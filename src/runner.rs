@@ -92,9 +92,15 @@ impl Instance {
         }
     }
 
+    /// Kill the server. Await the returned process to know its memory is free.
+    fn stop(&self) -> Option<tokio::process::Child> {
+        let mut c = self.child.lock().unwrap().take()?;
+        let _ = c.start_kill();
+        Some(c)
+    }
+
     fn kill(&self) {
-        if let Some(mut c) = self.child.lock().unwrap().take() {
-            let _ = c.start_kill();
+        if let Some(mut c) = self.stop() {
             tokio::spawn(async move {
                 let _ = c.wait().await;
             });
@@ -231,24 +237,7 @@ impl Runner {
                     Some((t, o)) => t.elapsed().as_secs() >= every || (!unified && o != ours),
                 };
                 if due {
-                    let devices = r
-                        .cfg
-                        .llama_server_bin()
-                        .ok()
-                        .and_then(|b| crate::gpu::probe(&b));
-                    let mut g = r.gpu.write().unwrap();
-                    // Keep the last good answer if llama-server is momentarily unavailable.
-                    if let Some(d) = devices {
-                        if d.is_empty() && !g.probed {
-                            tracing::warn!(
-                                "llama-server found no GPU; models will run on the CPU \
-                                 (if you have one, its backend's libraries didn't load)"
-                            );
-                        }
-                        g.devices = d;
-                        g.ours_at_probe = ours;
-                    }
-                    g.probed = true;
+                    r.probe_gpu(ours);
                     last = Some((Instant::now(), ours));
                 }
                 drop(r);
@@ -275,6 +264,29 @@ impl Runner {
             std::thread::sleep(Duration::from_millis(50));
         }
         self.gpu.read().unwrap().clone()
+    }
+
+    /// Ask llama.cpp for each GPU's total and free memory. `ours` is what our
+    /// loaded models account for right now.
+    fn probe_gpu(&self, ours: u64) {
+        let devices = self
+            .cfg
+            .llama_server_bin()
+            .ok()
+            .and_then(|b| crate::gpu::probe(&b));
+        let mut g = self.gpu.write().unwrap();
+        // Keep the last good answer if llama-server is momentarily unavailable.
+        if let Some(d) = devices {
+            if d.is_empty() && !g.probed {
+                tracing::warn!(
+                    "llama-server found no GPU; models will run on the CPU \
+                     (if you have one, its backend's libraries didn't load)"
+                );
+            }
+            g.devices = d;
+            g.ours_at_probe = ours;
+        }
+        g.probed = true;
     }
 
     fn used_memory(&self) -> u64 {
@@ -378,7 +390,23 @@ impl Runner {
         let manifest_for_switch = manifest.clone();
         let plan = self.plan_for(&manifest, &opts, embedding);
         let need = plan.as_ref().map_or(manifest.size, |p| p.total_bytes());
-        self.make_room(&manifest, need);
+        // Let unloaded models exit first, or the new one allocates while
+        // their VRAM is still taken and spills into system RAM.
+        let stopped = self.make_room(&manifest, need);
+        let evicted = !stopped.is_empty();
+        for mut c in stopped {
+            let _ = tokio::time::timeout(Duration::from_secs(15), c.wait()).await;
+        }
+        // The plan counted on the evicted models' estimated sizes; measure
+        // what's really free now and plan again from that.
+        let (plan, need) = if evicted {
+            tokio::task::block_in_place(|| self.probe_gpu(self.used_memory()));
+            let plan = self.plan_for(&manifest, &opts, embedding);
+            let need = plan.as_ref().map_or(manifest.size, |p| p.total_bytes());
+            (plan, need)
+        } else {
+            (plan, need)
+        };
         self.loading
             .lock()
             .unwrap()
@@ -660,13 +688,26 @@ impl Runner {
         Some(p)
     }
 
-    fn make_room(&self, incoming: &Manifest, need: u64) {
+    /// Unload idle models, least recently used first, until the new one fits:
+    /// within the model limit, our budget and, on discrete GPUs, the VRAM
+    /// that's actually free (other programs use it too). Returns the stopped
+    /// servers, to wait on before the new one allocates.
+    fn make_room(&self, incoming: &Manifest, need: u64) -> Vec<tokio::process::Child> {
         let budget = self.budget();
+        let g = self.gpu_state();
+        let vram: u64 = g.devices.iter().map(|d| d.total).sum();
+        // VRAM other programs held at the last probe.
+        let others = (vram > 0 && !g.devices.iter().any(|d| d.unified())).then(|| {
+            let free: u64 = g.devices.iter().map(|d| d.free).sum();
+            vram.saturating_sub(free).saturating_sub(g.ours_at_probe)
+        });
+        let mut stopped = vec![];
         let mut map = self.instances.lock().unwrap();
         loop {
             let used: u64 = map.values().map(|i| i.mem_bytes).sum();
             let too_many = map.len() >= self.cfg.max_loaded_models.max(1);
-            let too_big = used + need > budget;
+            let too_big = used + need > budget
+                || others.is_some_and(|o| o + used + need + (256 << 20) > vram);
             if !too_many && !too_big {
                 break;
             }
@@ -679,7 +720,7 @@ impl Runner {
                 Some(k) => {
                     let i = map.remove(&k).unwrap();
                     tracing::info!("evicting {} to make room for {}", k.name, incoming.name);
-                    i.kill();
+                    stopped.extend(i.stop());
                 }
                 None => {
                     tracing::warn!(
@@ -690,6 +731,7 @@ impl Runner {
                 }
             }
         }
+        stopped
     }
 
     async fn spawn(
