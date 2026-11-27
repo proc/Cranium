@@ -513,6 +513,11 @@ impl Runner {
             auto_max: self.cfg.max_auto_ctx,
             allow_q8: self.cfg.flash_attn != "off",
             kv_types: None,
+            mtp: self.cfg.speculative != "off"
+                && info.and_then(|i| {
+                    let a = i.architecture()?.to_string();
+                    i.get_u64(&format!("{a}.nextn_predict_layers"))
+                }) > Some(0),
         })
     }
 
@@ -640,6 +645,13 @@ impl Runner {
                     v.clone().unwrap_or_else(|| "f16".into()),
                 )),
             },
+            mtp: !embedding
+                && self
+                    .cfg
+                    .llama_server_bin()
+                    .ok()
+                    .and_then(|b| self.speculation(m, &b))
+                    .is_some_and(|(label, _)| label == "MTP"),
         });
         if ooms > 0 && p.auto {
             p.reason

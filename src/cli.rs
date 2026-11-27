@@ -18,8 +18,9 @@ pub fn human_size(b: u64) -> String {
     let units = ["B", "KB", "MB", "GB", "TB"];
     let mut v = b as f64;
     let mut i = 0;
-    while v >= 1000.0 && i < units.len() - 1 {
-        v /= 1000.0;
+    // Binary units, matching how the OS and GPU tools report memory.
+    while v >= 1024.0 && i < units.len() - 1 {
+        v /= 1024.0;
         i += 1;
     }
     if i == 0 {

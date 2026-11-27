@@ -512,8 +512,10 @@ export function fmtBytes(b: number): string {
   if (!b) return "0 B";
   const u = ["B", "KB", "MB", "GB", "TB"];
   let i = 0;
-  while (b >= 1000 && i < u.length - 1) {
-    b /= 1000;
+  // Binary units, as Windows, macOS Activity Monitor and GPU tools report
+  // memory: a 24 GB card is 24 × 1024³ bytes.
+  while (b >= 1024 && i < u.length - 1) {
+    b /= 1024;
     i++;
   }
   return `${b.toFixed(i === 0 ? 0 : b < 10 ? 2 : 1)} ${u[i]}`;

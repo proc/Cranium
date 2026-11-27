@@ -19,6 +19,9 @@ const OVERHEAD_FIXED: u64 = 512 << 20;
 /// Memory left unused after weights, KV and overhead, like llama.cpp's
 /// default `--fit-target`. Idle models are evicted to make room for others.
 const MARGIN: u64 = 1 << 30;
+/// MTP drafting's own compute buffers (draft logits and hidden states);
+/// measured about 0.7 GB on Qwen3.8-27B.
+const MTP_OVERHEAD: u64 = 768 << 20;
 /// Below this, try an 8-bit KV cache to get a usefully large window.
 const Q8_THRESHOLD: u32 = 32768;
 const MIN_CTX: u32 = 2048;
@@ -31,6 +34,9 @@ pub struct KvShape {
     pub swa_per_token: u64,
     /// Sliding window size (tokens) for those layers.
     pub window: u64,
+    /// K+V elements per token over MTP (`nextn`) layers, which only get a
+    /// KV cache when MTP speculative decoding is on.
+    pub mtp_per_token: u64,
 }
 
 impl KvShape {
@@ -55,11 +61,13 @@ pub struct Plan {
     pub model_max: u32,
     /// Human-readable explanation, shown in the UI.
     pub reason: String,
+    /// Compute buffers and runtime overhead (including MTP drafting's).
+    pub overhead_bytes: u64,
 }
 
 impl Plan {
     pub fn total_bytes(&self) -> u64 {
-        self.weights_bytes + self.kv_bytes + overhead(self.weights_bytes)
+        self.weights_bytes + self.kv_bytes + self.overhead_bytes
     }
 }
 
@@ -97,6 +105,8 @@ pub fn kv_shape(info: &GgufInfo) -> Option<KvShape> {
     };
     // Qwen3-Next style: only every Nth layer is full attention.
     let full_every = num("full_attention_interval").filter(|n| *n > 0);
+    // MTP layers are the last `nextn_predict_layers` blocks.
+    let first_mtp = layers.saturating_sub(num("nextn_predict_layers").unwrap_or(0));
 
     let window = num("attention.sliding_window").unwrap_or(0);
     let swa_every = if window > 0 { swa_pattern(&arch) } else { None };
@@ -110,6 +120,10 @@ pub fn kv_shape(info: &GgufInfo) -> Option<KvShape> {
             continue;
         }
         let i = i as u64;
+        if i >= first_mtp {
+            shape.mtp_per_token += h * (kdim + vdim);
+            continue;
+        }
         if let Some(n) = full_every
             && (i + 1) % n != 0
         {
@@ -149,6 +163,9 @@ pub struct Inputs<'a> {
     pub allow_q8: bool,
     /// Explicit K and V cache types from the model's settings.
     pub kv_types: Option<(String, String)>,
+    /// MTP speculative decoding will be on: its draft layers get a KV cache
+    /// and compute buffers of their own.
+    pub mtp: bool,
 }
 
 /// Bytes per element of a llama.cpp KV cache type.
@@ -172,8 +189,14 @@ pub const CACHE_TYPES: &[&str] = &[
 
 pub fn plan(i: Inputs) -> Plan {
     let model_max = i.model_max.max(MIN_CTX);
-    let shape = i.info.and_then(kv_shape);
+    let shape = i.info.and_then(kv_shape).map(|mut s| {
+        if i.mtp {
+            s.full_per_token += s.mtp_per_token;
+        }
+        s
+    });
     let kv = |ctx: u32, per: f64| shape.map(|s| s.bytes(ctx, per)).unwrap_or(0);
+    let overhead = overhead(i.weights) + if i.mtp { MTP_OVERHEAD } else { 0 };
     let mut p = Plan {
         ctx: 0,
         cache_type: "f16".into(),
@@ -183,8 +206,9 @@ pub fn plan(i: Inputs) -> Plan {
         auto: i.requested.is_none(),
         model_max,
         reason: String::new(),
+        overhead_bytes: overhead,
     };
-    let free = i.budget.saturating_sub(i.weights + overhead(i.weights));
+    let free = i.budget.saturating_sub(i.weights + overhead);
     // Explicit cache types: use them as-is (no automatic switching).
     let forced = i.kv_types.as_ref().map(|(k, v)| {
         let label = if k == v {
@@ -255,7 +279,7 @@ pub fn plan(i: Inputs) -> Plan {
     p.kv_bytes = shape.bytes(p.ctx, per);
     let cache_label = cache.clone();
     p.cache_type = cache;
-    let gb = |b: u64| b as f64 / 1e9;
+    let gb = |b: u64| b as f64 / (1u64 << 30) as f64;
     p.reason = if p.ctx >= model_max {
         format!(
             "model maximum ({} tokens), {:.1} GB KV cache",
@@ -352,6 +376,38 @@ mod tests {
     }
 
     #[test]
+    fn mtp_layers() {
+        // Qwen3.8-27B: 64 layers (every 4th full attention) + 1 MTP layer.
+        let q = info(
+            "qwen35",
+            json!({"block_count": 65, "attention.head_count": 24, "attention.head_count_kv": 4, "attention.key_length": 256, "attention.value_length": 256, "full_attention_interval": 4, "nextn_predict_layers": 1}),
+        );
+        let s = kv_shape(&q).unwrap();
+        assert_eq!(s.full_per_token, 16 * 4 * 512);
+        assert_eq!(s.mtp_per_token, 4 * 512);
+
+        let gb = 1u64 << 30;
+        let base = Inputs {
+            info: Some(&q),
+            weights: 15 * gb,
+            model_max: 262144,
+            budget: 22 * gb,
+            requested: None,
+            auto_max: 262144,
+            allow_q8: true,
+            kv_types: Some(("q8_0".into(), "q8_0".into())),
+            mtp: false,
+        };
+        let off = plan(base.clone());
+        let on = plan(Inputs { mtp: true, ..base });
+        // MTP's KV cache and buffers come out of the window, and everything
+        // still fits with the margin to spare.
+        assert!(on.ctx < off.ctx, "{on:?} vs {off:?}");
+        assert!(on.total_bytes() + MARGIN <= 22 * gb, "{on:?}");
+        assert_eq!(on.overhead_bytes, off.overhead_bytes + MTP_OVERHEAD);
+    }
+
+    #[test]
     fn plans() {
         let i = info(
             "qwen3moe",
@@ -367,6 +423,7 @@ mod tests {
             auto_max: 131072,
             allow_q8: true,
             kv_types: None,
+            mtp: false,
         };
         // Plenty of room: capped by the auto limit.
         let p = plan(Inputs { ..base.clone() });
