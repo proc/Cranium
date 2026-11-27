@@ -140,8 +140,9 @@ impl Hub {
         let resp = self.get(&url).send().await?;
         match resp.status().as_u16() {
             200 => Ok(resp.json().await?),
+            // Hugging Face answers 401 for repos that don't exist, too.
             401 | 403 => bail!(
-                "access to {repo} denied; it may be gated. Accept its license on huggingface.co and set HF_TOKEN"
+                "{repo} was not found, or it's private or gated. If it's gated, accept its license on huggingface.co and add your token in Settings"
             ),
             404 => bail!("repository {repo} not found on Hugging Face"),
             s => bail!("Hugging Face returned HTTP {s} for {repo}"),

@@ -1,22 +1,23 @@
 import { useEffect, useState } from "react";
-import { Activity, Download, Gauge, Library, MessageSquare, Settings as SettingsIcon } from "lucide-react";
+import { Activity, Compass, Download, Gauge, Library, MessageSquare, Settings as SettingsIcon } from "lucide-react";
 import { EngineInfo, api, inTauri, initEngine, openUrl } from "./api";
-import { loadChats, refreshModels, useStore } from "./store";
+import { isActive, loadChats, refreshModels, useStore, watchPulls } from "./store";
 import Chat from "./views/Chat";
 import Models from "./views/Models";
 import Discover from "./views/Discover";
+import Downloads from "./views/Downloads";
 import Running from "./views/Running";
 import Settings from "./views/Settings";
 import Stats from "./views/Stats";
 
-export type View = "chat" | "models" | "discover" | "running" | "stats" | "settings";
+export type View = "chat" | "models" | "discover" | "downloads" | "running" | "stats" | "settings";
 
 export default function App() {
   const [view, setView] = useState<View>("chat");
   const [engine, setEngine] = useState<EngineInfo | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
   const [llamaMissing, setLlamaMissing] = useState<string | null>(null);
-  const activePulls = useStore((s) => Object.values(s.pulls).filter((p) => !p.done).length);
+  const activePulls = useStore((s) => Object.values(s.pulls).filter(isActive).length);
   const running = useRunningCount(!!engine && !fatal);
 
   // Web links open in the user's browser, not inside the app window.
@@ -43,6 +44,7 @@ export default function App() {
           return;
         }
         await Promise.all([loadChats(), refreshModels()]);
+        watchPulls();
         const cfg = await api.config();
         setLlamaMissing(cfg.llama_server_resolved ? null : (cfg.install_hint ?? "brew install llama.cpp"));
       } catch (err: any) {
@@ -56,7 +58,8 @@ export default function App() {
   const nav: { id: View; icon: React.ReactNode; label: string; badge?: number }[] = [
     { id: "chat", icon: <MessageSquare size={19} />, label: "Chat" },
     { id: "models", icon: <Library size={19} />, label: "Models" },
-    { id: "discover", icon: <Download size={19} />, label: "Discover", badge: activePulls },
+    { id: "discover", icon: <Compass size={19} />, label: "Discover" },
+    { id: "downloads", icon: <Download size={19} />, label: "Downloads", badge: activePulls },
     { id: "running", icon: <Activity size={19} />, label: "Running", badge: running },
     { id: "stats", icon: <Gauge size={19} />, label: "Stats" },
   ];
@@ -96,6 +99,7 @@ export default function App() {
             {view === "chat" && <Chat go={setView} />}
             {view === "models" && <Models go={setView} />}
             {view === "discover" && <Discover go={setView} />}
+            {view === "downloads" && <Downloads go={setView} />}
             {view === "running" && <Running />}
             {view === "stats" && <Stats />}
             {view === "settings" && <Settings engine={engine} />}

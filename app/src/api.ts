@@ -13,6 +13,9 @@ export async function initEngine(): Promise<EngineInfo> {
   if (inTauri) {
     engine = await invoke<EngineInfo>("engine_info");
   } else {
+    // Browser (dev) mode: `?engine=http://127.0.0.1:PORT` points at another engine.
+    const override = new URLSearchParams(location.search).get("engine");
+    if (override && /^http:\/\/(127\.0\.0\.1|localhost):\d+$/.test(override)) base = override;
     engine = { url: base, embedded: false, error: null, version: "dev" };
   }
   base = engine.url;
@@ -423,6 +426,11 @@ export const api = {
   createKey: (name: string) => req<{ id: string; name: string; prefix: string; key: string }>("POST", "/api/public/keys", { name }),
   deleteKey: (id: string) => req("DELETE", `/api/public/keys/${id}`),
   pull: (model: string, signal?: AbortSignal) => stream("/api/pull", { model }, signal),
+  downloads: () => req<{ downloads: import("./store").Pull[] }>("GET", "/api/downloads").then((r) => r.downloads),
+  downloadAdd: (model: string) => req("POST", "/api/downloads", { model }),
+  downloadPause: (model: string) => req("POST", "/api/downloads/pause", { model }),
+  downloadRemove: (model: string) => req("POST", "/api/downloads/remove", { model }),
+  downloadsClear: () => req("POST", "/api/downloads/clear"),
   chat: (body: unknown, signal?: AbortSignal) => stream("/api/chat", body, signal),
 };
 

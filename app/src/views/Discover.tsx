@@ -21,7 +21,7 @@ import {
 import type { View } from "../App";
 import { HfModel, RepoFiles, Variant, api, fmtAgo, fmtBytes, fmtCount, fmtCtx, fmtParams } from "../api";
 import { renderCard } from "../markdown";
-import { cancelPull, dismissPull, newChat, pullModel, useStore } from "../store";
+import { Pull, isActive, newChat, pausePull, pullModel, useStore } from "../store";
 
 type Category = "all" | "chat" | "vision" | "code" | "reasoning" | "moe" | "embedding";
 type SizeBucket = "any" | "tiny" | "small" | "medium" | "large";
@@ -591,7 +591,7 @@ function FilesTab({
       <div className="variants">
         {list.map((v) => {
           const p = pulls[v.name];
-          const installed = v.installed || p?.status === "success";
+          const installed = v.installed || p?.state === "done";
           const ql = quality(v.bits);
           const ratio = files.budget ? v.memory / files.budget : 0;
           const fit: Fit = !files.budget ? "" : !v.fits ? "bad" : ratio > 0.7 ? "tight" : "good";
@@ -620,8 +620,8 @@ function FilesTab({
                     <span className={`fit ${fit}`}>{FIT_LABEL[fit]}</span>
                   </div>
                 )}
-                {p && !p.done && <Progress p={p} />}
-                {p?.error && <div className="err small">{p.error}</div>}
+                {p && isActive(p) && <Progress p={p} />}
+                {p?.state === "failed" && <div className="err small">{p.error}</div>}
               </div>
               <div className="stack" style={{ gap: 4, alignItems: "flex-end" }}>
                 {installed ? (
@@ -634,9 +634,9 @@ function FilesTab({
                   >
                     <Check size={14} /> Chat
                   </button>
-                ) : p && !p.done ? (
-                  <button className="btn ghost sm" onClick={() => cancelPull(v.name)}>
-                    Cancel
+                ) : p && isActive(p) ? (
+                  <button className="btn ghost sm" onClick={() => pausePull(v.name)}>
+                    Pause
                   </button>
                 ) : (
                   <button
@@ -644,7 +644,7 @@ function FilesTab({
                     disabled={files.format === "mlx" && !files.mlx_supported}
                     onClick={() => pullModel(v.name)}
                   >
-                    <Download size={14} /> {p?.status === "cancelled" ? "Resume" : "Get"}
+                    <Download size={14} /> {p?.state === "paused" ? "Resume" : p?.state === "failed" ? "Retry" : "Get"}
                   </button>
                 )}
                 <button className="icon-btn" title={`Copy “cranium pull ${v.name}”`} onClick={() => copy(v)}>
@@ -762,19 +762,27 @@ function VersionsTab({ repo, info, mlx, onOpen }: { repo: string; info: HfModel 
   );
 }
 
-function Progress({ p }: { p: { total: number; completed: number; bytesPerSec: number; status: string } }) {
+function Progress({ p }: { p: Pull }) {
   const pct = p.total ? (p.completed / p.total) * 100 : 0;
-  const eta = p.bytesPerSec > 0 ? (p.total - p.completed) / p.bytesPerSec : 0;
+  const eta = p.bytes_per_sec > 0 ? (p.total - p.completed) / p.bytes_per_sec : 0;
   return (
     <div className="progress-wrap">
       <div className="progress">
         <div style={{ width: `${pct}%` }} />
       </div>
       <div className="muted small row between">
-        <span>{p.status === "downloading" ? `${fmtBytes(p.completed)} / ${fmtBytes(p.total)}` : p.status}</span>
-        {p.bytesPerSec > 0 && p.status === "downloading" && (
+        <span>
+          {p.state === "retrying"
+            ? `Connection lost, retrying${p.retry_in ? ` in ${p.retry_in}s` : ""}`
+            : p.state === "queued"
+              ? "Queued"
+              : p.total
+                ? `${fmtBytes(p.completed)} / ${fmtBytes(p.total)}`
+                : p.status}
+        </span>
+        {p.bytes_per_sec > 0 && p.state === "downloading" && (
           <span>
-            {fmtBytes(p.bytesPerSec)}/s · {eta < 60 ? `${Math.ceil(eta)}s` : `${Math.ceil(eta / 60)}m`} left
+            {fmtBytes(p.bytes_per_sec)}/s · {eta < 60 ? `${Math.ceil(eta)}s` : `${Math.ceil(eta / 60)}m`} left
           </span>
         )}
       </div>
@@ -783,52 +791,18 @@ function Progress({ p }: { p: { total: number; completed: number; bytesPerSec: n
 }
 
 function DownloadsTray({ go }: { go: (v: View) => void }) {
-  const pulls = Object.values(useStore((s) => s.pulls));
-  if (!pulls.length) return null;
+  const active = Object.values(useStore((s) => s.pulls)).filter(isActive);
+  if (!active.length) return null;
+  const done = active.reduce((a, p) => a + p.completed, 0);
+  const total = active.reduce((a, p) => a + p.total, 0);
   return (
-    <div className="tray">
-      <h3 className="section-title">Downloads</h3>
-      {pulls.map((p) => (
-        <div key={p.name} className="tray-row">
-          <div className="grow">
-            <div className="strong small">{p.name}</div>
-            {!p.done ? (
-              <Progress p={p} />
-            ) : p.error ? (
-              <div className="err small">{p.error}</div>
-            ) : (
-              <div className="muted small">{p.status === "success" ? "Ready" : p.status}</div>
-            )}
-          </div>
-          {!p.done ? (
-            <button className="btn ghost sm" onClick={() => cancelPull(p.name)}>
-              Cancel
-            </button>
-          ) : (
-            <>
-              {p.status === "success" && (
-                <button
-                  className="btn sm"
-                  onClick={() => {
-                    newChat(p.name);
-                    go("chat");
-                  }}
-                >
-                  Chat
-                </button>
-              )}
-              {p.status === "cancelled" && (
-                <button className="btn sm" onClick={() => pullModel(p.name)}>
-                  Resume
-                </button>
-              )}
-              <button className="icon-btn" onClick={() => dismissPull(p.name)} title="Dismiss">
-                <X size={14} />
-              </button>
-            </>
-          )}
-        </div>
-      ))}
-    </div>
+    <button className="dl-strip" onClick={() => go("downloads")}>
+      <Download size={14} className="accent-text" />
+      <span className="grow">
+        Downloading {active.length === 1 ? active[0].name : `${active.length} models`}
+        {total ? ` · ${Math.floor((done / total) * 100)}%` : ""}
+      </span>
+      <span className="muted small">View downloads →</span>
+    </button>
   );
 }

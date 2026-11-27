@@ -88,6 +88,11 @@ Cranium picks up models you already have in other apps, without copying or re-do
   - **Downloads:** run in the background with progress, cancel and resume.
 - **Models**: details, capabilities, the chat template, raw GGUF metadata, and custom variants (system prompt, context length, temperature, extra llama-server flags).
 - **Running**: loaded models, memory use against the eviction threshold, unload, and live llama-server logs.
+- **Downloads**: every model download in one place, with speed, time left, pause, resume, retry and cancel. Downloads run in the engine, so closing the window doesn't stop them.
+  - **Restarts:** unfinished downloads resume automatically when Cranium starts.
+  - **Dropped connections:** retried with backoff, up to 5 minutes between tries.
+  - **Partial files:** kept on pause and deleted on cancel.
+  - **Concurrency:** two run at a time; the rest queue.
 - **Settings**: engine, performance, Hugging Face token and storage settings.
 
 ```sh

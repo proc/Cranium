@@ -59,16 +59,21 @@ export type Gen = {
   since: number;
 };
 
+/** A download, as the engine reports it (downloads run in the engine). */
 export type Pull = {
   name: string;
+  state: "queued" | "downloading" | "retrying" | "paused" | "failed" | "done";
   status: string;
   total: number;
   completed: number;
-  bytesPerSec: number;
-  error?: string;
-  done: boolean;
-  controller: AbortController;
+  bytes_per_sec: number;
+  error: string | null;
+  attempts: number;
+  retry_in: number | null;
+  added_at: string;
+  finished_at: string | null;
 };
+export const isActive = (p: Pull) => p.state === "queued" || p.state === "downloading" || p.state === "retrying";
 
 type State = {
   chats: Chat[];
@@ -387,56 +392,55 @@ async function generate(chatId: string) {
 }
 
 // ---------- downloads ----------
+// Downloads run in the engine: they continue when this window closes, resume
+// when Cranium restarts and retry when the connection drops. We just poll.
 
-export function pullModel(name: string) {
-  if (state.pulls[name] && !state.pulls[name].done) return;
-  const controller = new AbortController();
-  const p: Pull = { name, status: "starting", total: 0, completed: 0, bytesPerSec: 0, done: false, controller };
-  const upd = (patch: Partial<Pull>) => set((s) => ({ pulls: { ...s.pulls, [name]: { ...s.pulls[name], ...patch } } }));
-  set((s) => ({ pulls: { ...s.pulls, [name]: p } }));
+let pollTimer: ReturnType<typeof setTimeout> | null = null;
 
-  (async () => {
-    const parts: Record<string, { total: number; completed: number }> = {};
-    let lastT = performance.now();
-    let lastBytes = -1; // set on first progress event (a resumed pull starts part-way)
-    let rate = 0;
-    try {
-      for await (const ev of await api.pull(name, controller.signal)) {
-        if (ev.digest) {
-          parts[ev.digest] = { total: ev.total ?? 0, completed: ev.completed ?? 0 };
-          const total = Object.values(parts).reduce((a, b) => a + b.total, 0);
-          const completed = Object.values(parts).reduce((a, b) => a + b.completed, 0);
-          const now = performance.now();
-          if (lastBytes < 0) {
-            lastBytes = completed;
-            lastT = now;
-          } else if (now - lastT > 500) {
-            const inst = ((completed - lastBytes) / (now - lastT)) * 1000;
-            rate = rate ? rate * 0.6 + inst * 0.4 : inst;
-            lastT = now;
-            lastBytes = completed;
-          }
-          upd({ status: "downloading", total, completed, bytesPerSec: rate });
-        } else if (ev.status) {
-          upd({ status: ev.status });
-        }
-      }
-      upd({ status: "success", done: true });
-      await refreshModels();
-    } catch (e: any) {
-      upd({ done: true, status: e?.name === "AbortError" ? "cancelled" : "error", error: e?.name === "AbortError" ? undefined : String(e?.message ?? e) });
-    }
-  })();
+export async function refreshPulls() {
+  try {
+    const list = await api.downloads();
+    const before = state.pulls;
+    const pulls: Record<string, Pull> = {};
+    for (const p of list) pulls[p.name] = p;
+    const finished = list.some((p) => p.state === "done" && before[p.name] && before[p.name].state !== "done");
+    set({ pulls });
+    if (finished) refreshModels();
+  } catch {
+    /* engine busy or restarting; try again next tick */
+  }
 }
 
-export function cancelPull(name: string) {
-  state.pulls[name]?.controller.abort();
+/** Keep the download list fresh: quickly while something's downloading. */
+export function watchPulls() {
+  if (pollTimer) return;
+  const loop = async () => {
+    await refreshPulls();
+    const active = Object.values(state.pulls).some(isActive);
+    pollTimer = setTimeout(loop, active ? 1000 : 4000);
+  };
+  loop();
 }
 
-export function dismissPull(name: string) {
-  set((s) => {
-    const pulls = { ...s.pulls };
-    delete pulls[name];
-    return { pulls };
-  });
+export async function pullModel(name: string) {
+  await api.downloadAdd(name);
+  await refreshPulls();
+}
+
+export async function pausePull(name: string) {
+  await api.downloadPause(name);
+  await refreshPulls();
+}
+
+/** Cancel: stop and delete what was downloaded so far (or forget a finished one). */
+export async function cancelPull(name: string) {
+  await api.downloadRemove(name);
+  await refreshPulls();
+}
+
+export const dismissPull = cancelPull;
+
+export async function clearFinishedPulls() {
+  await api.downloadsClear();
+  await refreshPulls();
 }

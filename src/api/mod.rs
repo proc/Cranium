@@ -22,7 +22,9 @@ use std::sync::Arc;
 
 pub struct AppState {
     pub runner: Arc<Runner>,
-    pub hub: Hub,
+    pub hub: Arc<Hub>,
+    /// Model downloads (persistent, resumable).
+    pub downloads: Arc<crate::downloads::Downloads>,
     pub http: reqwest::Client,
     /// Connected servers; rebuilt when settings change.
     pub servers: std::sync::RwLock<Arc<crate::remote::Servers>>,
@@ -87,6 +89,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/models/plan", post(preview_plan))
         .route("/api/variants", get(variants))
         .route("/api/hf/explore", get(hf_explore))
+        .route("/api/downloads", get(downloads_list).post(downloads_add))
+        .route("/api/downloads/pause", post(downloads_pause))
+        .route("/api/downloads/remove", post(downloads_remove))
+        .route("/api/downloads/clear", post(downloads_clear))
         .route("/api/memory", get(memory))
         .route("/api/hf/model", get(hf_model))
         .route("/api/config", get(get_config).put(put_config))
@@ -131,8 +137,11 @@ impl Server {
 /// Bind and start serving in the background (used by the CLI daemon and the desktop app).
 pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     let store = store::Store::open()?;
+    let hub = Arc::new(Hub::new(&cfg)?);
+    let runner = Runner::new(cfg.clone(), store.clone());
     let state = Arc::new(AppState {
-        hub: Hub::new(&cfg)?,
+        downloads: crate::downloads::Downloads::start(hub.clone(), runner.clone()),
+        hub,
         http: reqwest::Client::builder()
             .pool_idle_timeout(std::time::Duration::from_secs(30))
             .build()?,
@@ -144,7 +153,7 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         llama_versions: Default::default(),
         ollama_fallback: Default::default(),
         app_fallback: Default::default(),
-        runner: Runner::new(cfg.clone(), store.clone()),
+        runner,
     });
     // Pick up models from Ollama / LM Studio in the background.
     {
@@ -771,6 +780,36 @@ async fn variants(State(s): S, Query(q): Query<VariantsQ>) -> ApiResult<Json<Val
         "mlx_runs": mlx_runs,
         "header": arch,
     })))
+}
+
+async fn downloads_list(State(s): S) -> Json<Value> {
+    Json(json!({ "downloads": s.downloads.list() }))
+}
+
+/// Start (or resume) a download; it continues even if this request ends.
+async fn downloads_add(State(s): S, Body(req): Body<NameReq>) -> ApiResult<Json<Value>> {
+    let name = req.get()?.to_string();
+    if name.split('/').count() < 2 || crate::remote::is_remote(&name) {
+        return Err(ApiError::bad(
+            "expected a Hugging Face repo like owner/repo[:QUANT]",
+        ));
+    }
+    Ok(Json(json!(s.downloads.add(&name))))
+}
+
+async fn downloads_pause(State(s): S, Body(req): Body<NameReq>) -> ApiResult<Json<Value>> {
+    s.downloads.pause(req.get()?);
+    Ok(Json(json!({})))
+}
+
+async fn downloads_remove(State(s): S, Body(req): Body<NameReq>) -> ApiResult<Json<Value>> {
+    s.downloads.remove(req.get()?);
+    Ok(Json(json!({})))
+}
+
+async fn downloads_clear(State(s): S) -> Json<Value> {
+    s.downloads.clear_finished();
+    Json(json!({}))
 }
 
 /// GPU memory: what models can use, what's in use, and the devices.

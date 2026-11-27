@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod config;
+pub mod downloads;
 pub mod gguf;
 pub mod gpu;
 pub mod hf;
