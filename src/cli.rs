@@ -1159,7 +1159,11 @@ pub async fn update(
         }
         return Ok(());
     }
-    if !lc::is_update(&av, current.as_ref()) {
+    let broken = match &current {
+        Some(c) => !lc::sees_gpu(&c.server_path(), &c.backend).await,
+        None => false,
+    };
+    if !lc::is_update(&av, current.as_ref()) && !broken {
         println!("already on {label}");
         return Ok(());
     }

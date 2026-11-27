@@ -232,6 +232,12 @@ impl Runner {
                     let mut g = r.gpu.write().unwrap();
                     // Keep the last good answer if llama-server is momentarily unavailable.
                     if let Some(d) = devices {
+                        if d.is_empty() && !g.probed {
+                            tracing::warn!(
+                                "llama-server found no GPU; models will run on the CPU \
+                                 (if you have one, its backend's libraries didn't load)"
+                            );
+                        }
                         g.devices = d;
                         g.ours_at_probe = ours;
                     }

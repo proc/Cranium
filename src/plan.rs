@@ -16,9 +16,9 @@ const F16: f64 = 2.0;
 const Q8_0: f64 = 34.0 / 32.0;
 /// Compute buffers and runtime overhead on top of weights + KV.
 const OVERHEAD_FIXED: u64 = 512 << 20;
-/// Share of free memory (after weights) one model's KV cache may claim, so
-/// other models still fit alongside it.
-const KV_SHARE: f64 = 0.5;
+/// Memory left unused after weights, KV and overhead, like llama.cpp's
+/// default `--fit-target`. Idle models are evicted to make room for others.
+const MARGIN: u64 = 1 << 30;
 /// Below this, try an 8-bit KV cache to get a usefully large window.
 const Q8_THRESHOLD: u32 = 32768;
 const MIN_CTX: u32 = 2048;
@@ -124,11 +124,11 @@ pub fn kv_shape(info: &GgufInfo) -> Option<KvShape> {
     (shape.full_per_token + shape.swa_per_token > 0).then_some(shape)
 }
 
-/// Largest "nice" context ≤ `n`: a power of two from 4096 up, else a multiple of 1024.
+/// Largest "nice" context ≤ `n`: a multiple of 4096 from 4096 up, else of 1024.
 fn round_ctx(n: u64) -> u32 {
     let n = n.min(u32::MAX as u64) as u32;
     if n >= 4096 {
-        1u32 << (31 - n.leading_zeros())
+        n / 4096 * 4096
     } else {
         (n / 1024 * 1024).max(MIN_CTX)
     }
@@ -219,7 +219,7 @@ pub fn plan(i: Inputs) -> Plan {
         p.reason = "8192 tokens (couldn't size the KV cache for this architecture)".into();
         return p;
     };
-    let kv_budget = (free as f64 * KV_SHARE) as u64;
+    let kv_budget = free.saturating_sub(MARGIN);
     let cap = model_max.min(i.auto_max.max(MIN_CTX));
     let fit = |per: f64| -> u32 {
         // Largest ctx with shape.bytes(ctx) <= kv_budget (bytes grow monotonically).
@@ -371,16 +371,17 @@ mod tests {
         // Plenty of room: capped by the auto limit.
         let p = plan(Inputs { ..base.clone() });
         assert_eq!((p.ctx, p.cache_type.as_str()), (131072, "f16"));
-        // Tight: smaller window, power of two, within budget.
+        // Tight: smaller window, multiple of 4096, using all but the margin.
         let p = plan(Inputs {
-            budget: 22 * gb,
+            budget: 24 * gb,
             ..base.clone()
         });
-        assert!(p.ctx.is_power_of_two() && p.ctx < 131072, "{p:?}");
-        assert!(p.kv_bytes <= (22 * gb - 18 * gb) / 2);
+        assert!(p.ctx % 4096 == 0 && p.ctx < 131072, "{p:?}");
+        assert!(p.total_bytes() + MARGIN <= 24 * gb, "{p:?}");
+        assert!(p.total_bytes() + MARGIN + 4096 * 98304 > 24 * gb, "{p:?}");
         // Very tight: switches to an 8-bit cache to double the window.
         let p = plan(Inputs {
-            budget: 19 * gb + gb / 2,
+            budget: 20 * gb + gb / 2,
             ..base.clone()
         });
         assert_eq!(p.cache_type, "q8_0", "{p:?}");

@@ -235,7 +235,8 @@ pub fn unsloth_asset_matches(name: &str, tag: &str, backend: &str) -> bool {
     match backend {
         "cpu" => variant == "cpu",
         "vulkan" => variant == "vulkan",
-        // "portable" bundles the CUDA runtime and covers the widest range of GPUs.
+        // "portable" covers the widest range of GPUs. On Windows it does not
+        // include the CUDA runtime; see `official_cudart`.
         "cuda-12" => variant == "cuda12-portable",
         "cuda-13" => variant == "cuda13-portable",
         _ => false,
@@ -285,6 +286,9 @@ pub struct GhAsset {
     pub size: u64,
     #[serde(default)]
     pub digest: Option<String>,
+    /// Set when the file lives in a different release than the build itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub browser_download_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -450,15 +454,55 @@ async fn resolve_unsloth(
                 rel.tag_name
             )
         })?;
+    let extra = if cfg!(windows) && backend.starts_with("cuda") {
+        Some(official_cudart(http, build_number(&rel.tag_name), backend).await?)
+    } else {
+        None
+    };
     Ok(Available {
         repo: "unsloth".into(),
         build: rel.tag_name.clone(),
         channel: channel.into(),
         backend: backend.into(),
         asset,
-        extra: None,
+        extra,
         release: Some(format!("upstream b{}", build_number(&rel.tag_name))),
     })
+}
+
+/// Unsloth's Windows CUDA bundles leave out cudart/cuBLAS (Unsloth Studio gets
+/// them from PyTorch's wheels); without them llama.cpp silently runs on the
+/// CPU. Take the runtime from the official release of the same upstream
+/// build, or the newest one, as official CUDA builds do.
+async fn official_cudart(http: &reqwest::Client, build: u64, backend: &str) -> Result<GhAsset> {
+    let API = api("official");
+    // `cuda-13` → `cudart-llama-bin-win-cuda-13.5-x64.zip`
+    let wanted = |a: &GhAsset| {
+        a.name.starts_with("cudart-")
+            && a.name.contains(&format!("-win-{backend}."))
+            && a.name.ends_with(&format!("-{}.zip", arch()))
+    };
+    let mut tried = vec![];
+    for url in [
+        format!("{API}/releases/tags/b{build}"),
+        format!("{API}/releases/latest"),
+    ] {
+        let Ok(rel) = gh::<GhRelease>(http, &url).await else {
+            continue;
+        };
+        if let Some(a) = rel.assets.iter().find(|a| wanted(a)) {
+            let mut a = a.clone();
+            a.browser_download_url =
+                Some(format!("{}/{}/{}", dl("official"), rel.tag_name, a.name));
+            return Ok(a);
+        }
+        tried.push(rel.tag_name);
+    }
+    bail!(
+        "couldn't find the {backend} runtime (cudart) for Unsloth's build in llama.cpp releases {}; \
+         without it llama.cpp would run on the CPU only",
+        tried.join(", ")
+    )
 }
 
 /// Is `av` newer than what's installed for the same source and backend?
@@ -503,10 +547,14 @@ pub async fn install(av: &Available, mut on: impl FnMut(Progress)) -> Result<Ins
     };
     let dir = root().join(&id);
     if let Some(i) = installed().into_iter().find(|i| i.id == id) {
-        on(status(format!("{id} is already installed")));
-        let i2 = activate(&i.id)?;
-        on(status("success"));
-        return Ok(i2);
+        if sees_gpu(&i.server_path(), &av.backend).await {
+            on(status(format!("{id} is already installed")));
+            let i2 = activate(&i.id)?;
+            on(status("success"));
+            return Ok(i2);
+        }
+        // E.g. an Unsloth CUDA build installed before Cranium added its runtime.
+        on(status(format!("{id} can't use the GPU; reinstalling")));
     }
     let staging = root().join(format!(".{id}.partial"));
     let _ = std::fs::remove_dir_all(&staging);
@@ -515,9 +563,13 @@ pub async fn install(av: &Available, mut on: impl FnMut(Progress)) -> Result<Ins
 
     for a in std::iter::once(&av.asset).chain(av.extra.iter()) {
         let file = root().join(format!(".{}", a.name));
+        let url = a
+            .browser_download_url
+            .clone()
+            .unwrap_or_else(|| format!("{}/{}/{}", dl(&av.repo), av.build, a.name));
         download(
             &http,
-            &format!("{}/{}/{}", dl(&av.repo), av.build, a.name),
+            &url,
             &file,
             a,
             &mut on,
@@ -559,6 +611,15 @@ pub async fn install(av: &Available, mut on: impl FnMut(Progress)) -> Result<Ins
     let version = probe_version(&server)
         .await
         .with_context(|| format!("{} didn't start on this machine", av.asset.name))?;
+    if !sees_gpu(&server, &av.backend).await {
+        let _ = std::fs::remove_dir_all(&staging);
+        bail!(
+            "{} runs, but its {} backend found no GPU (missing driver or runtime libraries?), \
+             so models would run on the CPU only. Try another backend.",
+            av.asset.name,
+            av.backend
+        );
+    }
 
     let rel = server.strip_prefix(&staging).unwrap().to_path_buf();
     let _ = std::fs::remove_dir_all(&dir);
@@ -714,6 +775,21 @@ pub async fn probe_version(bin: &Path) -> Result<String> {
             text.lines().rev().take(3).collect::<Vec<_>>().join(" | ")
         ),
     }
+}
+
+/// Does a GPU build actually reach a GPU? A backend whose libraries fail to
+/// load (e.g. CUDA without cudart) leaves llama.cpp quietly on the CPU.
+/// CPU builds, and probes that can't run at all, count as fine.
+pub async fn sees_gpu(bin: &Path, backend: &str) -> bool {
+    if backend == "cpu" {
+        return true;
+    }
+    let bin = bin.to_path_buf();
+    tokio::task::spawn_blocking(move || crate::gpu::probe(&bin))
+        .await
+        .ok()
+        .flatten()
+        .is_none_or(|d| !d.is_empty())
 }
 
 /// Build number from a `--version` string ("… (build 12774, …)").
