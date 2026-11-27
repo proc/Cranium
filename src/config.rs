@@ -19,6 +19,8 @@ pub struct Config {
     /// Which llama.cpp to use: `auto` (Cranium's own if installed, else the
     /// system's), `managed` or `system`. An explicit `llama_server` path wins.
     pub llama_source: String,
+    /// Where Cranium's llama.cpp comes from: `official` (ggml-org) or `unsloth`.
+    pub llama_repo: String,
     /// Update channel for Cranium's llama.cpp: `stable` or `latest`.
     pub llama_channel: String,
     /// Build flavour: `auto`, `metal`, `cuda-12`, `cuda-13`, `vulkan`, `cpu`, `rocm`, `sycl`.
@@ -64,6 +66,7 @@ impl Default for Config {
             llama_server: None,
             mlx_server: None,
             llama_source: "auto".into(),
+            llama_repo: "official".into(),
             llama_channel: "stable".into(),
             llama_backend: "auto".into(),
             llama_auto_update: false,

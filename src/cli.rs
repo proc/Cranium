@@ -1115,19 +1115,26 @@ pub async fn update(
     check: bool,
     channel: Option<String>,
     build: Option<String>,
+    repo: Option<String>,
 ) -> Result<()> {
     use cranium::llamacpp as lc;
     let backend = lc::backend_for(cfg);
     let target = build
         .or(channel)
         .unwrap_or_else(|| cfg.llama_channel.clone());
-    let av = lc::resolve(&target, &backend).await?;
+    // Choosing a source on the command line makes it the saved choice, so
+    // update checks follow it.
+    if let Some(r) = &repo
+        && r != &cfg.llama_repo
+        && !check
+    {
+        let mut c2 = cfg.clone();
+        c2.llama_repo = r.clone();
+        c2.save()?;
+    }
+    let repo = repo.unwrap_or_else(|| cfg.llama_repo.clone());
+    let av = lc::resolve(&repo, &target, &backend).await?;
     let current = lc::current();
-    let have = current
-        .as_ref()
-        .filter(|c| c.backend == backend)
-        .map(|c| c.number())
-        .unwrap_or(0);
     let label = av
         .release
         .as_ref()
@@ -1143,19 +1150,18 @@ pub async fn update(
                     .unwrap_or("nothing".into())
             ),
         }
-        if lc::build_number(&av.build) > have {
+        if lc::is_update(&av, current.as_ref()) {
             println!("available: {label} — run `cranium update` to install");
         } else {
             println!("up to date ({label} is the newest on {})", av.channel);
         }
         return Ok(());
     }
-    if lc::build_number(&av.build) <= have && current.as_ref().is_some_and(|c| c.build == av.build)
-    {
+    if !lc::is_update(&av, current.as_ref()) {
         println!("already on {label}");
         return Ok(());
     }
-    println!("installing llama.cpp {label} for {backend}…");
+    println!("installing {} llama.cpp {label} for {backend}…", av.repo);
     let bar = ProgressBar::new(av.asset.size);
     bar.set_style(
         ProgressStyle::with_template(

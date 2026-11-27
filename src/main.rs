@@ -124,9 +124,12 @@ enum Cmd {
         /// `stable` (default from settings) or `latest`
         #[arg(long)]
         channel: Option<String>,
-        /// A specific build, e.g. b12816
+        /// A specific build, e.g. b12816 (or an Unsloth tag like b12776-mix-ef2df21)
         #[arg(long)]
         build: Option<String>,
+        /// `official` (ggml-org) or `unsloth`
+        #[arg(long)]
+        repo: Option<String>,
     },
     /// List installed llama.cpp versions, switch (`use ID`) or `remove ID`
     Runtime {
@@ -230,7 +233,8 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
             check,
             channel,
             build,
-        } => cli::update(&cfg, check, channel, build).await,
+            repo,
+        } => cli::update(&cfg, check, channel, build, repo).await,
         Cmd::Runtime { action, id } => cli::runtime(&cfg, action.as_deref(), id.as_deref()).await,
         Cmd::Set { model, pairs } => cli::set(&model, &pairs),
         Cmd::Logs { model, lines } => cli::logs(&cfg, &model, lines).await,

@@ -2,6 +2,15 @@ import { useEffect, useState } from "react";
 import { ArrowUpCircle, CheckCircle2, Download, RefreshCw, Trash2, XCircle } from "lucide-react";
 import { LlamaStatus, api, fmtBytes } from "../api";
 
+const REPO_LABEL: Record<string, string> = {
+  official: "Official (ggml-org)",
+  unsloth: "Unsloth (upstream + Unsloth patches)",
+};
+/** Build types each source publishes. */
+const REPO_BACKENDS: Record<string, string[]> = {
+  unsloth: ["metal", "cuda-12", "cuda-13", "vulkan", "cpu"],
+};
+
 const BACKEND_LABEL: Record<string, string> = {
   metal: "Metal (Apple GPU)",
   "cuda-12": "CUDA 12 (NVIDIA)",
@@ -76,7 +85,7 @@ export default function LlamaRuntime() {
         <div className="grow">
           <div className="strong">
             {a.source === "managed"
-              ? `Cranium's llama.cpp · build ${st.current?.build.slice(1)} · ${BACKEND_LABEL[st.current?.backend ?? ""] ?? st.current?.backend}`
+              ? `Cranium's llama.cpp · ${st.current?.repo === "unsloth" ? `Unsloth ${st.current?.build}` : `build ${st.current?.build.slice(1)}`} · ${BACKEND_LABEL[st.current?.backend ?? ""] ?? st.current?.backend}`
               : a.source === "system"
                 ? "System llama.cpp"
                 : a.source === "custom"
@@ -108,7 +117,8 @@ export default function LlamaRuntime() {
         <div className="row gap update-row">
           <ArrowUpCircle size={15} className="accent-text" />
           <span className="grow small">
-            Update available: <b>{releaseLabel(u.build, u.release)}</b> on the {u.channel} channel
+            Update available: <b>{u.repo === "unsloth" ? "Unsloth " : ""}{releaseLabel(u.build, u.release)}</b>
+            {u.repo === "unsloth" ? "" : ` on the ${u.channel} channel`}
             {u.size ? ` · ${fmtBytes(u.size)}` : ""}
           </span>
           <button className="btn primary sm" disabled={!!busy} onClick={() => install()}>
@@ -117,7 +127,7 @@ export default function LlamaRuntime() {
         </div>
       ) : u?.build ? (
         <div className="muted small">
-          Up to date — newest on the {u.channel} channel is {releaseLabel(u.build, u.release)}
+          Up to date — newest {u.repo === "unsloth" ? "Unsloth build" : `on the ${u.channel} channel`} is {releaseLabel(u.build, u.release)}
           {u.checked_at && ` · checked ${new Date(u.checked_at).toLocaleTimeString()}`}
         </div>
       ) : null}
@@ -143,8 +153,23 @@ export default function LlamaRuntime() {
           </select>
         </label>
         <label className="field">
+          <span>Source</span>
+          <select value={st.settings.repo ?? "official"} disabled={!!busy} onChange={(e) => saveSetting({ llama_repo: e.target.value })}>
+            {(st.repos ?? [{ id: "official" }]).map((r) => (
+              <option key={r.id} value={r.id}>
+                {REPO_LABEL[r.id] ?? r.id}
+              </option>
+            ))}
+          </select>
+          <small className="muted">
+            {st.settings.repo === "unsloth"
+              ? "Upstream builds plus Unsloth's patches: newer model support and NVIDIA speedups."
+              : "The official builds from the llama.cpp project."}
+          </small>
+        </label>
+        <label className="field">
           <span>Update channel</span>
-          <select value={st.settings.channel} disabled={!!busy} onChange={(e) => saveSetting({ llama_channel: e.target.value })}>
+          <select value={st.settings.channel} disabled={!!busy || st.settings.repo === "unsloth"} onChange={(e) => saveSetting({ llama_channel: e.target.value })}>
             <option value="stable">Stable — llama.cpp releases</option>
             <option value="latest">Latest — newest build (several a day)</option>
           </select>
@@ -153,7 +178,7 @@ export default function LlamaRuntime() {
           <span>Build</span>
           <select value={st.settings.backend} disabled={!!busy} onChange={(e) => saveSetting({ llama_backend: e.target.value })}>
             <option value="auto">Automatic ({BACKEND_LABEL[st.auto_backend] ?? st.auto_backend})</option>
-            {st.backends.map((b) => (
+            {st.backends.filter((b) => !REPO_BACKENDS[st.settings.repo] || REPO_BACKENDS[st.settings.repo].includes(b)).map((b) => (
               <option key={b} value={b}>
                 {BACKEND_LABEL[b] ?? b}
               </option>
@@ -174,6 +199,7 @@ export default function LlamaRuntime() {
             return (
               <div key={i.id} className="row gap key-row">
                 <span className="strong small mono">{i.build}</span>
+                {i.repo === "unsloth" && <span className="cap">Unsloth</span>}
                 <span className="muted small">{BACKEND_LABEL[i.backend] ?? i.backend}</span>
                 <span className="muted small grow">installed {new Date(i.installed_at).toLocaleDateString()}</span>
                 {active ? (

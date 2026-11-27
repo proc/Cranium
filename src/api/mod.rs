@@ -1100,16 +1100,12 @@ async fn llama_check(s: &Arc<AppState>, background: bool) -> anyhow::Result<Valu
     let cfg = s.live.read().unwrap().clone();
     let backend = crate::llamacpp::backend_for(&cfg);
     let current = crate::llamacpp::current();
-    let result = crate::llamacpp::resolve(&cfg.llama_channel, &backend).await;
+    let result = crate::llamacpp::resolve(&cfg.llama_repo, &cfg.llama_channel, &backend).await;
     let info = match &result {
         Ok(av) => {
-            let have = current
-                .as_ref()
-                .filter(|c| c.backend == backend)
-                .map(|c| c.number())
-                .unwrap_or(0);
             json!({
-                "available": crate::llamacpp::build_number(&av.build) > have,
+                "available": crate::llamacpp::is_update(av, current.as_ref()),
+                "repo": av.repo,
                 "build": av.build,
                 "release": av.release,
                 "channel": av.channel,
@@ -1163,11 +1159,13 @@ async fn llama_status(State(s): S) -> ApiResult<Json<Value>> {
         "system": system.map(|p| json!({ "path": p, "version": system_version })),
         "settings": {
             "source": cfg.llama_source,
+            "repo": cfg.llama_repo,
             "channel": cfg.llama_channel,
             "backend": cfg.llama_backend,
             "auto_update": cfg.llama_auto_update,
         },
         "backends": crate::llamacpp::backends(),
+        "repos": crate::llamacpp::REPOS.iter().map(|(id, path)| json!({ "id": id, "github": path })).collect::<Vec<_>>(),
         "auto_backend": crate::llamacpp::auto_backend(),
         "update": s.llama_update.lock().unwrap().clone(),
     })))
@@ -1194,7 +1192,7 @@ async fn llama_install(State(s): S, Body(req): Body<LlamaInstallReq>) -> ApiResu
     tokio::spawn(async move {
         let tx2 = tx.clone();
         let run = async {
-            let av = crate::llamacpp::resolve(&target, &backend).await?;
+            let av = crate::llamacpp::resolve(&cfg.llama_repo, &target, &backend).await?;
             let _ = tx2.send(
                 json!({ "status": format!("installing llama.cpp {} ({})", av.build, av.backend) }),
             );

@@ -102,9 +102,11 @@ Use `--bundles msi` for an MSI installer instead. The unsigned installer trigger
 
 ## Cranium's own llama.cpp
 
-Cranium installs and updates its own copy of llama.cpp from the official prebuilt releases on GitHub, kept in `~/.cranium/llama.cpp/`. It picks the right build for your machine (Metal on Apple Silicon; CUDA when an NVIDIA GPU is present; Vulkan or CPU otherwise) and you can override that. Every download is verified against GitHub's SHA-256 digest and test-run before it's switched on. The previous version is kept for rollback, and idle models restart on the new version automatically.
+Cranium installs and updates its own copy of llama.cpp from prebuilt releases on GitHub (official or Unsloth's), kept in `~/.cranium/llama.cpp/`. It picks the right build for your machine (Metal on Apple Silicon; CUDA when an NVIDIA GPU is present; Vulkan or CPU otherwise) and you can override that. Every download is verified against GitHub's SHA-256 digest and test-run before it's switched on. The previous version is kept for rollback, and idle models restart on the new version automatically.
 
 - **Channels:** `stable` follows llama.cpp's versioned releases (e.g. `v1.1.0` → build `b12774`); `latest` follows the newest build, published several times a day.
+- **Sources:** `official` (ggml-org/llama.cpp) or `unsloth` ([unslothai/llama.cpp](https://github.com/unslothai/llama.cpp)): upstream builds plus Unsloth's patches, mostly NVIDIA CUDA speedups and early support for new models. On Apple Silicon the two benchmark the same. Unsloth publishes its own releases, so channels don't apply to it. Pick one in Settings → Engine → Source or with `cranium update --repo unsloth`; the choice is saved.
+- **Rate limits:** update checks use GitHub's anonymous API (60 requests an hour). Set `GITHUB_TOKEN` to raise the limit.
 - **Settings → Engine** shows the active version, available updates (checked every 6 hours, optionally installed automatically), and the installed versions with Use and Remove.
 - **Which binary is used:** a custom path set in Settings wins; otherwise *Automatic* uses Cranium's copy if installed and the system's `llama-server` otherwise. You can also force either.
 
@@ -113,6 +115,8 @@ cranium update --check      # what's installed / available
 cranium update              # install or update (default channel from settings)
 cranium update --channel latest
 cranium update --build b12816
+cranium update --repo unsloth     # switch to Unsloth's builds (saved)
+cranium update --repo official    # and back
 cranium runtime             # list installed versions
 cranium runtime use b12774-metal   # switch / roll back
 ```

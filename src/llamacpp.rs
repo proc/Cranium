@@ -1,3 +1,4 @@
+#![allow(non_snake_case)]
 //! Cranium's own copy of llama.cpp: official prebuilt releases from
 //! github.com/ggml-org/llama.cpp, installed under `~/.cranium/llama.cpp/`.
 //!
@@ -17,8 +18,25 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 
-const API: &str = "https://api.github.com/repos/ggml-org/llama.cpp";
-const DL: &str = "https://github.com/ggml-org/llama.cpp/releases/download";
+/// Where builds come from: `official` (ggml-org) or `unsloth` (unslothai's
+/// fork: upstream builds plus their patch sets, tagged `b12776-mix-<hash>`).
+pub const REPOS: &[(&str, &str)] = &[
+    ("official", "ggml-org/llama.cpp"),
+    ("unsloth", "unslothai/llama.cpp"),
+];
+
+fn repo_path(repo: &str) -> &'static str {
+    REPOS
+        .iter()
+        .find(|(id, _)| *id == repo)
+        .map_or("ggml-org/llama.cpp", |(_, p)| p)
+}
+fn api(repo: &str) -> String {
+    format!("https://api.github.com/repos/{}", repo_path(repo))
+}
+fn dl(repo: &str) -> String {
+    format!("https://github.com/{}/releases/download", repo_path(repo))
+}
 const SERVER: &str = if cfg!(windows) {
     "llama-server.exe"
 } else {
@@ -37,6 +55,9 @@ pub struct Installed {
     pub id: String,
     pub build: String,
     pub backend: String,
+    /// `official` or `unsloth`.
+    #[serde(default = "official")]
+    pub repo: String,
     /// The release file it came from.
     pub asset: String,
     /// Path of llama-server relative to the install folder.
@@ -55,8 +76,18 @@ impl Installed {
     }
 }
 
+fn official() -> String {
+    "official".into()
+}
+
+/// Upstream build number of a tag: `b12774` / `b12776-mix-ef2df21` → 12774 / 12776.
 pub fn build_number(build: &str) -> u64 {
-    build.trim_start_matches('b').parse().unwrap_or(0)
+    build
+        .trim_start_matches('b')
+        .split(|c: char| !c.is_ascii_digit())
+        .next()
+        .and_then(|n| n.parse().ok())
+        .unwrap_or(0)
 }
 
 /// All installed versions, newest first.
@@ -80,6 +111,9 @@ pub fn installed() -> Vec<Installed> {
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct Current {
     id: String,
+    /// What was active before, kept for rollback.
+    #[serde(default)]
+    previous: Option<String>,
 }
 
 /// The active managed install, if any.
@@ -96,7 +130,14 @@ pub fn activate(id: &str) -> Result<Installed> {
         .with_context(|| format!("llama.cpp {id} isn't installed"))?;
     std::fs::create_dir_all(root())?;
     let tmp = root().join("current.json.tmp");
-    std::fs::write(&tmp, serde_json::to_vec(&Current { id: id.to_string() })?)?;
+    let previous = current().map(|c| c.id).filter(|p| p != id);
+    std::fs::write(
+        &tmp,
+        serde_json::to_vec(&Current {
+            id: id.to_string(),
+            previous,
+        })?,
+    )?;
     std::fs::rename(tmp, root().join("current.json"))?;
     Ok(i)
 }
@@ -113,18 +154,25 @@ pub fn remove(id: &str) -> Result<()> {
     Ok(())
 }
 
-/// Remove old installs, keeping the active one and the newest others up to KEEP.
+/// Remove old installs: keep the active version and the one that was active
+/// before it (for rollback).
 fn prune() {
-    let active = current().map(|c| c.id);
-    let mut kept = 0;
+    let c: Current = std::fs::read_to_string(root().join("current.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    let mut keep: Vec<String> = vec![c.id.clone()];
+    keep.extend(c.previous.clone());
+    // Nothing recorded as previous (older installs): keep the newest other one.
+    if keep.len() < KEEP
+        && let Some(other) = installed().into_iter().find(|i| i.id != c.id)
+    {
+        keep.push(other.id);
+    }
     for i in installed() {
-        if Some(&i.id) == active.as_ref() || kept < KEEP - 1 {
-            if Some(&i.id) != active.as_ref() {
-                kept += 1;
-            }
-            continue;
+        if !keep.contains(&i.id) {
+            let _ = std::fs::remove_dir_all(root().join(&i.id));
         }
-        let _ = std::fs::remove_dir_all(root().join(&i.id));
     }
 }
 
@@ -169,6 +217,27 @@ fn arch() -> &'static str {
         "arm64"
     } else {
         "x64"
+    }
+}
+
+/// Unsloth's Windows/Linux files: `app-<tag>-<windows|linux>-<arch>-<variant>.<ext>`;
+/// macOS files use the official naming.
+pub fn unsloth_asset_matches(name: &str, tag: &str, backend: &str) -> bool {
+    if cfg!(target_os = "macos") {
+        return asset_matches(name, tag, backend);
+    }
+    let os = if cfg!(windows) { "windows" } else { "linux" };
+    let Some(rest) = name.strip_prefix(&format!("app-{tag}-{os}-{}-", arch())) else {
+        return false;
+    };
+    let variant = rest.trim_end_matches(".tar.gz").trim_end_matches(".zip");
+    match backend {
+        "cpu" => variant == "cpu",
+        "vulkan" => variant == "vulkan",
+        // "portable" bundles the CUDA runtime and covers the widest range of GPUs.
+        "cuda-12" => variant == "cuda12-portable",
+        "cuda-13" => variant == "cuda13-portable",
+        _ => false,
     }
 }
 
@@ -219,6 +288,7 @@ pub struct GhAsset {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct Available {
+    pub repo: String,
     pub build: String,
     pub channel: String,
     pub backend: String,
@@ -230,7 +300,18 @@ pub struct Available {
 }
 
 fn client() -> Result<reqwest::Client> {
+    let mut headers = reqwest::header::HeaderMap::new();
+    // Optional: a GitHub token raises the API limit (60 requests/hour anonymously).
+    if let Some(t) = std::env::var("GITHUB_TOKEN")
+        .ok()
+        .or_else(|| std::env::var("GH_TOKEN").ok())
+        .filter(|t| !t.is_empty())
+        && let Ok(v) = format!("Bearer {t}").parse()
+    {
+        headers.insert(reqwest::header::AUTHORIZATION, v);
+    }
     Ok(reqwest::Client::builder()
+        .default_headers(headers)
         .user_agent(concat!("cranium/", env!("CARGO_PKG_VERSION")))
         .connect_timeout(Duration::from_secs(15))
         .build()?)
@@ -243,14 +324,20 @@ async fn gh<T: serde::de::DeserializeOwned>(http: &reqwest::Client, url: &str) -
         .send()
         .await?;
     if r.status() == reqwest::StatusCode::FORBIDDEN || r.status().as_u16() == 429 {
-        bail!("GitHub rate limit reached; try again in a few minutes");
+        bail!(
+            "GitHub's API limit was reached (60 requests/hour without a token); try again later, or set GITHUB_TOKEN"
+        );
     }
     Ok(r.error_for_status()?.json().await?)
 }
 
 /// The newest build on `channel` ("stable" or "latest") that has a binary for `backend`.
-pub async fn resolve(channel: &str, backend: &str) -> Result<Available> {
+pub async fn resolve(repo: &str, channel: &str, backend: &str) -> Result<Available> {
     let http = client()?;
+    if repo == "unsloth" {
+        return resolve_unsloth(&http, channel, backend).await;
+    }
+    let (API, DL) = (api(repo), dl(repo));
     let (build, release) = match channel {
         b if b.starts_with('b') && b[1..].chars().all(|c| c.is_ascii_digit()) => {
             (b.to_string(), None)
@@ -315,6 +402,7 @@ pub async fn resolve(channel: &str, backend: &str) -> Result<Available> {
     };
     let _ = rel.prerelease;
     Ok(Available {
+        repo: repo.into(),
         build,
         channel: channel.into(),
         backend: backend.into(),
@@ -322,6 +410,68 @@ pub async fn resolve(channel: &str, backend: &str) -> Result<Available> {
         extra,
         release,
     })
+}
+
+/// Unsloth publishes one release per patch set (`b12776-mix-<hash>`); every
+/// release is a "stable" mix of an approved upstream build, so channels map
+/// to the newest release (or a specific tag).
+async fn resolve_unsloth(
+    http: &reqwest::Client,
+    channel: &str,
+    backend: &str,
+) -> Result<Available> {
+    let API = api("unsloth");
+    let rel: GhRelease = if channel.starts_with('b') {
+        gh(http, &format!("{API}/releases/tags/{channel}")).await?
+    } else {
+        let list: Vec<GhRelease> = gh(http, &format!("{API}/releases?per_page=10")).await?;
+        list.into_iter()
+            .filter(|r| !r.prerelease)
+            .find(|r| {
+                r.assets
+                    .iter()
+                    .any(|a| unsloth_asset_matches(&a.name, &r.tag_name, backend))
+            })
+            .ok_or_else(|| {
+                anyhow!(
+                    "no recent Unsloth llama.cpp release has a {backend} build for this platform"
+                )
+            })?
+    };
+    let asset = rel
+        .assets
+        .iter()
+        .find(|a| unsloth_asset_matches(&a.name, &rel.tag_name, backend))
+        .cloned()
+        .ok_or_else(|| {
+            anyhow!(
+                "Unsloth llama.cpp {} has no {backend} build for this platform",
+                rel.tag_name
+            )
+        })?;
+    Ok(Available {
+        repo: "unsloth".into(),
+        build: rel.tag_name.clone(),
+        channel: channel.into(),
+        backend: backend.into(),
+        asset,
+        extra: None,
+        release: Some(format!("upstream b{}", build_number(&rel.tag_name))),
+    })
+}
+
+/// Is `av` newer than what's installed for the same source and backend?
+pub fn is_update(av: &Available, current: Option<&Installed>) -> bool {
+    match current {
+        Some(c) if c.repo == av.repo && c.backend == av.backend => {
+            build_number(&av.build) > c.number()
+                || (av.repo == "unsloth"
+                    && av.build != c.build
+                    && build_number(&av.build) >= c.number())
+        }
+        // Different source/backend selected (or nothing installed): offer it.
+        _ => true,
+    }
 }
 
 // ---------- install ----------
@@ -345,7 +495,11 @@ fn status(s: impl Into<String>) -> Progress {
 
 /// Download, verify, unpack, test and activate a build.
 pub async fn install(av: &Available, mut on: impl FnMut(Progress)) -> Result<Installed> {
-    let id = format!("{}-{}", av.build, av.backend);
+    let id = if av.repo == "official" {
+        format!("{}-{}", av.build, av.backend)
+    } else {
+        format!("{}-{}-{}", av.repo, av.build, av.backend)
+    };
     let dir = root().join(&id);
     if let Some(i) = installed().into_iter().find(|i| i.id == id) {
         on(status(format!("{id} is already installed")));
@@ -362,7 +516,7 @@ pub async fn install(av: &Available, mut on: impl FnMut(Progress)) -> Result<Ins
         let file = root().join(format!(".{}", a.name));
         download(
             &http,
-            &format!("{DL}/{}/{}", av.build, a.name),
+            &format!("{}/{}/{}", dl(&av.repo), av.build, a.name),
             &file,
             a,
             &mut on,
@@ -412,6 +566,7 @@ pub async fn install(av: &Available, mut on: impl FnMut(Progress)) -> Result<Ins
         id: id.clone(),
         build: av.build.clone(),
         backend: av.backend.clone(),
+        repo: av.repo.clone(),
         asset: av.asset.name.clone(),
         server: rel,
         version,
@@ -596,6 +751,33 @@ mod tests {
             "wrong build"
         );
         assert_eq!(build_number("b12774"), 12774);
+        assert_eq!(build_number("b12776-mix-ef2df21"), 12776);
+        if !cfg!(target_os = "macos") {
+            let os = if cfg!(windows) { "windows" } else { "linux" };
+            let ext = if cfg!(windows) { "zip" } else { "tar.gz" };
+            let t = "b12776-mix-ef2df21";
+            assert!(unsloth_asset_matches(
+                &format!("app-{t}-{os}-{}-vulkan.{ext}", arch()),
+                t,
+                "vulkan"
+            ));
+            assert!(unsloth_asset_matches(
+                &format!("app-{t}-{os}-{}-cuda12-portable.{ext}", arch()),
+                t,
+                "cuda-12"
+            ));
+            assert!(!unsloth_asset_matches(
+                &format!("app-{t}-{os}-{}-cuda12-older.{ext}", arch()),
+                t,
+                "cuda-12"
+            ));
+        } else {
+            assert!(unsloth_asset_matches(
+                &format!("llama-b12776-mix-ef2df21-bin-macos-{}.tar.gz", arch()),
+                "b12776-mix-ef2df21",
+                "metal"
+            ));
+        }
         assert_eq!(
             version_build("1.1.0-dev (build 12774, commit 171527522)"),
             Some(12774)
