@@ -7,7 +7,19 @@ const CACHE_TYPES = ["f16", "bf16", "q8_0", "q5_1", "q5_0", "q4_1", "q4_0", "iq4
 const CTX_PRESETS = [2048, 4096, 8192, 16384, 32768, 65536, 131072, 262144];
 
 /** Every setting a model can override. Empty = automatic / global default. */
-export default function ModelSettings({ model, info, mlx, loaded }: { model: Model; info: ShowInfo; mlx: boolean; loaded: boolean | null }) {
+export default function ModelSettings({
+  model,
+  info,
+  mlx,
+  loaded,
+  onDirtyChange,
+}: {
+  model: Model;
+  info: ShowInfo;
+  mlx: boolean;
+  loaded: boolean | null;
+  onDirtyChange?: (dirty: boolean) => void;
+}) {
   const saved = info.cranium.params;
   const [p, setP] = useState<ModelParams>(() => normalize(saved));
   const [cfg, setCfg] = useState<Config | null>(null);
@@ -17,6 +29,7 @@ export default function ModelSettings({ model, info, mlx, loaded }: { model: Mod
   const [variant, setVariant] = useState("");
   const dirty = JSON.stringify(normalize(saved)) !== JSON.stringify(p);
   const maxCtx = info.cranium.context_length ?? 0;
+  useEffect(() => onDirtyChange?.(dirty), [dirty]);
 
   useEffect(() => {
     api.config().then(setCfg).catch(() => {});

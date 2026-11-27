@@ -540,13 +540,15 @@ async fn load_or_unload(
         }
         model.to_string()
     } else {
-        let name = s.runner.store().resolve(model)?.name;
+        let m = s.runner.store().resolve(model)?;
         if unload {
-            s.runner.unload(&name);
+            s.runner.unload(&m.name);
         } else {
-            drop(s.target(&name, load_opts(None, keep_alive, false)).await?);
+            // Embedding models load in embedding mode, as they'll be used.
+            let embedding = m.details.embedding;
+            drop(s.target(&m.name, load_opts(None, keep_alive, embedding)).await?);
         }
-        name
+        m.name
     };
     let reason = if unload { "unload" } else { "load" };
     let mut v =

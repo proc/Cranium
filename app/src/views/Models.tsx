@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { FolderOpen, MessageSquare, Play, Power, Trash2, X } from "lucide-react";
+import { FolderOpen, MessageSquare, Play, Power, Settings, Trash2, X } from "lucide-react";
 import type { View } from "../App";
 import { Model, ShowInfo, api, fmtBytes, reveal, shortName, sourceOf, tagOf } from "../api";
 import { isEmbedding, newChat, refreshModels, useStore } from "../store";
-import ModelSettings from "../components/ModelSettings";
+import ModelSettingsDialog from "../components/ModelSettingsDialog";
 
 export function SourceBadge({ m }: { m: Model }) {
   const s = sourceOf(m);
@@ -14,7 +14,44 @@ export function SourceBadge({ m }: { m: Model }) {
 export default function Models({ go }: { go: (v: View) => void }) {
   const models = useStore((s) => s.models);
   const [selected, setSelected] = useState<string | null>(null);
+  const [settingsFor, setSettingsFor] = useState<string | null>(null);
   const [q, setQ] = useState("");
+  // Which models are in memory: name → "ready" | "loading" (polled).
+  const [running, setRunning] = useState<Record<string, string>>({});
+  // Load/unload requests this window has in flight.
+  const [pending, setPending] = useState<Record<string, "load" | "unload">>({});
+  const [rowError, setRowError] = useState<string | null>(null);
+
+  const refreshRunning = () =>
+    api
+      .ps()
+      .then((ps) => setRunning(Object.fromEntries(ps.map((r) => [r.name, r.state ?? "ready"]))))
+      .catch(() => {});
+  useEffect(() => {
+    refreshRunning();
+    const t = setInterval(refreshRunning, 1500);
+    return () => clearInterval(t);
+  }, []);
+
+  const toggle = async (m: Model) => {
+    const unload = running[m.name] === "ready";
+    setPending((p) => ({ ...p, [m.name]: unload ? "unload" : "load" }));
+    setRowError(null);
+    if (!unload) setRunning((r) => ({ ...r, [m.name]: "loading" }));
+    try {
+      if (unload) await api.unload(m.name);
+      else await api.load(m.name);
+    } catch (e: any) {
+      setRowError(`${shortName(m.name)}: ${e.message}`);
+    } finally {
+      setPending((p) => {
+        const n = { ...p };
+        delete n[m.name];
+        return n;
+      });
+      refreshRunning();
+    }
+  };
   const total = models.reduce((a, m) => a + m.size, 0);
 
   useEffect(() => {
@@ -37,6 +74,14 @@ export default function Models({ go }: { go: (v: View) => void }) {
             </div>
           )}
         </header>
+        {rowError && (
+          <div className="banner err row gap">
+            <span className="grow">{rowError}</span>
+            <button className="icon-btn" onClick={() => setRowError(null)}>
+              <X size={14} />
+            </button>
+          </div>
+        )}
         {models.length === 0 ? (
           <div className="empty-inline">
             <p className="muted">No models yet.</p>
@@ -58,9 +103,26 @@ export default function Models({ go }: { go: (v: View) => void }) {
             </thead>
             <tbody>
               {shown.map((m) => (
-                <tr key={m.name} className={selected === m.name ? "on" : ""} onClick={() => setSelected(m.name)}>
+                <tr key={m.name} className={`${selected === m.name ? "on" : ""} ${running[m.name] === "ready" ? "loaded" : ""}`} onClick={() => setSelected(m.name)}>
                   <td>
-                    <div className="strong">{shortName(m.name)}</div>
+                    <div className="row gap4">
+                      <span className="strong">{shortName(m.name)}</span>
+                      {running[m.name] === "ready" && pending[m.name] !== "unload" && (
+                        <span className="state-chip loaded" title="In memory, ready to answer instantly">
+                          <i /> Loaded
+                        </span>
+                      )}
+                      {(running[m.name] === "loading" || pending[m.name] === "load") && (
+                        <span className="state-chip loading">
+                          <span className="spinner" /> Loading
+                        </span>
+                      )}
+                      {pending[m.name] === "unload" && (
+                        <span className="state-chip loading">
+                          <span className="spinner" /> Unloading
+                        </span>
+                      )}
+                    </div>
                     <div className="muted small">{m.cranium?.remote_id ?? (m.name.includes("/") ? m.name.split("/").slice(0, -1).join("/") : "local")}</div>
                   </td>
                   <td>
@@ -70,20 +132,53 @@ export default function Models({ go }: { go: (v: View) => void }) {
                   <td>
                     <span className="mono small">{tagOf(m.name) ?? m.details.quantization_level}</span>
                   </td>
-                  <td>{m.size ? fmtBytes(m.size) : "–"}</td>
+                  <td className="nowrap">{m.size ? fmtBytes(m.size) : "–"}</td>
                   <td className="right">
-                    {!isEmbedding(m) && (
+                    <div className="row gap4" style={{ justifyContent: "flex-end" }}>
+                    {!m.cranium?.remote_id && (
                       <button
-                        className="btn sm"
+                        className="icon-btn"
+                        title="Model settings"
+                        aria-label={`Settings for ${m.name}`}
                         onClick={(e) => {
                           e.stopPropagation();
-                          newChat(m.name);
-                          go("chat");
+                          setSettingsFor(m.name);
                         }}
                       >
-                        <MessageSquare size={14} /> Chat
+                        <Settings size={15} />
                       </button>
                     )}
+                    {!m.cranium?.remote_id &&
+                      (() => {
+                        const busy = !!pending[m.name] || running[m.name] === "loading";
+                        const loaded = running[m.name] === "ready";
+                        return (
+                          <button
+                            className={`btn sm load-btn ${loaded ? "" : "primary-soft"}`}
+                            disabled={busy}
+                            title={loaded ? "Free its memory" : "Load into memory now so the first reply is instant"}
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              toggle(m);
+                            }}
+                          >
+                            {busy ? (
+                              <>
+                                <span className="spinner" /> {pending[m.name] === "unload" ? "Unloading" : "Loading"}
+                              </>
+                            ) : loaded ? (
+                              <>
+                                <Power size={13} /> Unload
+                              </>
+                            ) : (
+                              <>
+                                <Play size={13} /> Load
+                              </>
+                            )}
+                          </button>
+                        );
+                      })()}
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -91,16 +186,27 @@ export default function Models({ go }: { go: (v: View) => void }) {
           </table>
         )}
       </div>
-      {selected && <ModelPanel key={selected} model={models.find((m) => m.name === selected)} onClose={() => setSelected(null)} go={go} />}
+      {selected && (
+        <ModelPanel
+          key={selected}
+          model={models.find((m) => m.name === selected)}
+          onClose={() => setSelected(null)}
+          onSettings={() => setSettingsFor(selected)}
+          go={go}
+        />
+      )}
+      {settingsFor && models.find((m) => m.name === settingsFor) && (
+        <ModelSettingsDialog model={models.find((m) => m.name === settingsFor)!} onClose={() => setSettingsFor(null)} />
+      )}
     </div>
   );
 }
 
-function ModelPanel({ model, onClose, go }: { model?: Model; onClose: () => void; go: (v: View) => void }) {
+function ModelPanel({ model, onClose, onSettings, go }: { model?: Model; onClose: () => void; onSettings: () => void; go: (v: View) => void }) {
   const [info, setInfo] = useState<ShowInfo | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [confirm, setConfirm] = useState(false);
-  const [tab, setTab] = useState<"overview" | "template" | "metadata" | "settings">("overview");
+  const [tab, setTab] = useState<"overview" | "template" | "metadata">("overview");
   // null = not known yet; drives Preload vs Unload.
   const [loaded, setLoaded] = useState<boolean | null>(null);
   const [busy, setBusy] = useState<"load" | "unload" | null>(null);
@@ -178,9 +284,16 @@ function ModelPanel({ model, onClose, go }: { model?: Model; onClose: () => void
           <h3>{shortName(model.name)}</h3>
           <div className="muted small mono">{model.name}</div>
         </div>
-        <button className="icon-btn" onClick={onClose}>
-          <X size={16} />
-        </button>
+        <div className="row gap4">
+          {!src.remote && (
+            <button className="icon-btn" title="Model settings" onClick={onSettings}>
+              <Settings size={16} />
+            </button>
+          )}
+          <button className="icon-btn" onClick={onClose}>
+            <X size={16} />
+          </button>
+        </div>
       </div>
       <div className="row gap wrap">
         {info?.capabilities.map((c) => (
@@ -190,7 +303,7 @@ function ModelPanel({ model, onClose, go }: { model?: Model; onClose: () => void
         ))}
       </div>
       <div className="tabs">
-        {(src.remote ? (["overview"] as const) : (["overview", "settings", "template", "metadata"] as const)).map((t) => (
+        {(src.remote ? (["overview"] as const) : (["overview", "template", "metadata"] as const)).map((t) => (
           <button key={t} className={tab === t ? "on" : ""} onClick={() => setTab(t)}>
             {t}
           </button>
@@ -340,7 +453,6 @@ function ModelPanel({ model, onClose, go }: { model?: Model; onClose: () => void
           </div>
         </>
       )}
-      {tab === "settings" && info && <ModelSettings key={model.name} model={model} info={info} mlx={mlx} loaded={loaded} />}
       {tab === "template" && <pre className="codeblock">{info?.template || "(no chat template)"}</pre>}
       {tab === "metadata" && <pre className="codeblock">{JSON.stringify(info?.model_info ?? {}, null, 2)}</pre>}
     </aside>
