@@ -358,22 +358,13 @@ fn same_model(a: &str, b: &str) -> bool {
 }
 
 fn spawn_detached(cmd: &[String]) -> std::io::Result<()> {
-    let mut c = std::process::Command::new(&cmd[0]);
-    c.args(&cmd[1..])
+    crate::process::detached(&cmd[0])
+        .args(&cmd[1..])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        c.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000 | 0x0000_0200);
-    }
-    c.spawn().map(|_| ())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|_| ())
 }
 
 // ---------- detection ----------
@@ -433,15 +424,7 @@ pub fn detect(cfg: &Config) -> Vec<ServerCfg> {
     .or_else(|| which("lms"));
     if let Some(bin) = lms {
         // The port is user-configurable; `lms` reports it even while stopped.
-        let port = std::process::Command::new(&bin)
-            .args(["server", "status", "--json"])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output()
-            .ok()
-            .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
-            .and_then(|v| v["port"].as_u64())
-            .unwrap_or(1234);
+        let port = lmstudio_port(&bin);
         v.push(ServerCfg {
             id: "lmstudio".into(),
             name: "LM Studio".into(),
@@ -558,7 +541,7 @@ fn lmstudio_catalog(s: &ServerCfg) -> Vec<RemoteModel> {
     let Some(bin) = s.start_command.first() else {
         return vec![];
     };
-    let out = std::process::Command::new(bin)
+    let out = crate::process::command(bin)
         .args(["ls", "--json"])
         .stdin(std::process::Stdio::null())
         .output();
@@ -635,4 +618,26 @@ mod tests {
         };
         assert_eq!(s.v1(), "http://h:1/v1");
     }
+}
+
+/// LM Studio's configured server port, via `lms server status --json`.
+/// Cached for a few minutes: detection runs often and this spawns a process.
+fn lmstudio_port(bin: &std::path::Path) -> u64 {
+    static CACHE: std::sync::Mutex<Option<(Instant, u64)>> = std::sync::Mutex::new(None);
+    if let Some((at, port)) = *CACHE.lock().unwrap()
+        && at.elapsed() < Duration::from_secs(300)
+    {
+        return port;
+    }
+    let port = crate::process::command(bin)
+        .args(["server", "status", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .and_then(|o| serde_json::from_slice::<Value>(&o.stdout).ok())
+        .and_then(|v| v["port"].as_u64())
+        .unwrap_or(1234);
+    *CACHE.lock().unwrap() = Some((Instant::now(), port));
+    port
 }

@@ -38,11 +38,11 @@ fn engine_info(engine: tauri::State<'_, Engine>) -> EngineInfo {
 #[tauri::command]
 fn reveal(path: String) -> Result<(), String> {
     #[cfg(target_os = "macos")]
-    let r = std::process::Command::new("open").arg(&path).spawn();
+    let r = cranium::process::command("open").arg(&path).spawn();
     #[cfg(target_os = "windows")]
-    let r = std::process::Command::new("explorer").arg(&path).spawn();
+    let r = cranium::process::command("explorer").arg(&path).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let r = std::process::Command::new("xdg-open").arg(&path).spawn();
+    let r = cranium::process::command("xdg-open").arg(&path).spawn();
     r.map(|_| ()).map_err(|e| e.to_string())
 }
 

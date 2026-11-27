@@ -7,6 +7,7 @@ pub mod gguf;
 pub mod hf;
 pub mod mlx;
 pub mod plan;
+pub mod process;
 pub mod public;
 pub mod remote;
 pub mod runner;

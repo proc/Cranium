@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufReadExt, BufReader};
-use tokio::process::{Child, Command};
+use tokio::process::Child;
 
 const LOG_LINES: usize = 400;
 const LOAD_TIMEOUT: Duration = Duration::from_secs(900);
@@ -538,14 +538,13 @@ impl Runner {
         tracing::debug!("{} {}", bin.display(), args.join(" "));
 
         let log_path = log_file(&manifest.name);
-        let mut cmd = Command::new(&bin);
+        let mut cmd = crate::process::tokio_command(&bin);
         cmd.args(&args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .kill_on_drop(true);
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash from the GUI app
+
         let mut child = cmd
             .spawn()
             .with_context(|| format!("starting {}", bin.display()))?;
@@ -838,7 +837,7 @@ fn free_port() -> Result<u16> {
 pub fn available_memory() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("vm_stat").output().ok()?;
+        let out = crate::process::command("vm_stat").output().ok()?;
         let text = String::from_utf8_lossy(&out.stdout);
         let page: u64 = text
             .split("page size of ")
@@ -883,7 +882,7 @@ pub fn available_memory() -> Option<u64> {
 fn system_memory() -> Option<u64> {
     #[cfg(target_os = "macos")]
     {
-        let out = std::process::Command::new("sysctl")
+        let out = crate::process::command("sysctl")
             .args(["-n", "hw.memsize"])
             .output()
             .ok()?;
@@ -903,13 +902,12 @@ fn system_memory() -> Option<u64> {
     }
     #[cfg(windows)]
     {
-        let out = std::process::Command::new("powershell")
+        let out = crate::process::command("powershell")
             .args([
                 "-NoProfile",
                 "-Command",
                 "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
             ])
-            .creation_flags_no_window()
             .output()
             .ok()?;
         String::from_utf8_lossy(&out.stdout).trim().parse().ok()
@@ -917,18 +915,5 @@ fn system_memory() -> Option<u64> {
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         None
-    }
-}
-
-#[cfg(windows)]
-trait NoWindow {
-    fn creation_flags_no_window(&mut self) -> &mut Self;
-}
-
-#[cfg(windows)]
-impl NoWindow for std::process::Command {
-    fn creation_flags_no_window(&mut self) -> &mut Self {
-        use std::os::windows::process::CommandExt;
-        self.creation_flags(0x0800_0000)
     }
 }

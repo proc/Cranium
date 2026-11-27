@@ -473,7 +473,7 @@ impl PublicService {
     async fn start_tailscale(&self, p: &PublicCfg, run: &mut Running) -> Result<()> {
         let bin = crate::config::which("tailscale")
             .context("Tailscale isn't installed (https://tailscale.com/download)")?;
-        let st = tokio::process::Command::new(&bin)
+        let st = crate::process::tokio_command(&bin)
             .args(["status", "--json"])
             .output()
             .await?;
@@ -499,7 +499,7 @@ impl PublicService {
         }
         // Foreground mode: Funnel stops (and cleans up) when this process ends,
         // and other Funnel routes the user has are left alone.
-        let mut child = tokio::process::Command::new(&bin)
+        let mut child = crate::process::tokio_command(&bin)
             .args([
                 "funnel",
                 &format!("--https={port}"),
@@ -551,7 +551,7 @@ impl PublicService {
             .cloudflare_tunnel_token
             .as_deref()
             .filter(|t| !t.is_empty());
-        let mut cmd = tokio::process::Command::new(&bin);
+        let mut cmd = crate::process::tokio_command(&bin);
         cmd.args(["tunnel", "--no-autoupdate"]);
         match named {
             Some(token) => {

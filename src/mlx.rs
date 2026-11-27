@@ -70,7 +70,7 @@ pub fn install(mut log: impl FnMut(&str)) -> Result<PathBuf> {
         log("creating environment with uv…");
         if !dir.join("bin/python").is_file() {
             run(
-                std::process::Command::new(&uv)
+                crate::process::command(&uv)
                     .args(["venv", "-q", "--python", "3.12"])
                     .arg(&dir),
                 &mut log,
@@ -78,7 +78,7 @@ pub fn install(mut log: impl FnMut(&str)) -> Result<PathBuf> {
         }
         log("installing mlx-lm…");
         run(
-            std::process::Command::new(&uv)
+            crate::process::command(&uv)
                 .args(["pip", "install", "-q", "--upgrade", "--python"])
                 .arg(dir.join("bin/python"))
                 .arg("mlx-lm"),
@@ -90,15 +90,13 @@ pub fn install(mut log: impl FnMut(&str)) -> Result<PathBuf> {
         log("creating environment…");
         if !dir.join("bin/python").is_file() {
             run(
-                std::process::Command::new(&py)
-                    .args(["-m", "venv"])
-                    .arg(&dir),
+                crate::process::command(&py).args(["-m", "venv"]).arg(&dir),
                 &mut log,
             )?;
         }
         log("installing mlx-lm…");
         run(
-            std::process::Command::new(dir.join("bin/pip")).args([
+            crate::process::command(dir.join("bin/pip")).args([
                 "install",
                 "-q",
                 "--upgrade",

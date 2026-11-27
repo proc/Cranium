@@ -116,23 +116,14 @@ impl Client {
             .create(true)
             .append(true)
             .open(log_dir.join("server.log"))?;
-        let mut cmd = std::process::Command::new(exe);
-        cmd.arg("serve")
+        // Its own process group (survives Ctrl-C here) and no console window.
+        cranium::process::detached(exe)
+            .arg("serve")
             .stdin(std::process::Stdio::null())
             .stdout(log.try_clone()?)
-            .stderr(log);
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            cmd.process_group(0);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP: survives Ctrl-C in this console.
-            cmd.creation_flags(0x0800_0000 | 0x0000_0200);
-        }
-        cmd.spawn().context("starting cranium daemon")?;
+            .stderr(log)
+            .spawn()
+            .context("starting cranium daemon")?;
         for _ in 0..100 {
             tokio::time::sleep(Duration::from_millis(100)).await;
             if self.alive().await {
