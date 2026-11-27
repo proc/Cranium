@@ -1,0 +1,189 @@
+import { useEffect, useRef, useState } from "react";
+import { Power, ScrollText, X } from "lucide-react";
+import { Running as R, StatsSnapshot, api, fmtBytes, fmtDuration, shortName } from "../api";
+
+type Activity = StatsSnapshot["inflight"][number];
+
+export default function Running() {
+  const [list, setList] = useState<R[] | null>(null);
+  const [logsFor, setLogsFor] = useState<string | null>(null);
+  const [mem, setMem] = useState(0);
+  const [activity, setActivity] = useState<Activity[]>([]);
+
+  useEffect(() => {
+    api.config().then((c) => setMem(c.system_memory ?? 0)).catch(() => {});
+    let alive = true;
+    const tick = () => {
+      api.ps().then((r) => alive && setList(r)).catch(() => {});
+      api.stats().then((s) => alive && setActivity(s.inflight)).catch(() => {});
+    };
+    tick();
+    const t = setInterval(tick, 1000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, []);
+
+  const used = (list ?? []).reduce((a, m) => a + m.size, 0);
+
+  return (
+    <div className="split">
+      <div className="page">
+        <header className="page-head" data-tauri-drag-region>
+          <h1>Running</h1>
+          <p className="muted">Models currently loaded in memory. Idle models unload automatically.</p>
+        </header>
+        {mem > 0 && (
+          <div className="mem">
+            <div className="row between small">
+              <span>Model memory</span>
+              <span className="muted">
+                {fmtBytes(used)} of {fmtBytes(mem)}
+              </span>
+            </div>
+            <div className="progress">
+              <div style={{ width: `${Math.min(100, (used / mem) * 100)}%` }} />
+              <i className="budget" title="Eviction threshold (75%)" style={{ left: "75%" }} />
+            </div>
+          </div>
+        )}
+        {list && list.length === 0 && <div className="muted pad">Nothing loaded. Models load on first use.</div>}
+        <div className="run-list">
+          {list?.map((m) => (
+            m.state === "loading" ? (
+              <div key={m.name + "loading"} className="run-card">
+                <div className="strong row gap">
+                  <span className="spinner" /> {shortName(m.name)}
+                </div>
+                <div className="muted small">
+                  Loading into memory… {fmtDuration(m.uptime_secs)}
+                  {m.size ? ` · ${fmtBytes(m.size)}` : ""}
+                </div>
+                <div className="progress indeterminate">
+                  <div />
+                </div>
+              </div>
+            ) : (
+            <div key={m.name + m.embedding} className="run-card">
+              <div className="row between">
+                <div>
+                  <div className="strong">
+                    {m.active_requests > 0 && <i className="live-dot" />}
+                    {shortName(m.name)} {m.embedding && <span className="cap">embedding</span>}
+                  </div>
+                  <div className="muted small mono">{m.name}</div>
+                </div>
+                <div className="row gap">
+                  <button className="btn sm" onClick={() => setLogsFor(m.name)}>
+                    <ScrollText size={14} /> Logs
+                  </button>
+                  <button className="btn sm" onClick={() => api.unload(m.name)}>
+                    <Power size={14} /> Unload
+                  </button>
+                </div>
+              </div>
+              {m.ctx_reason && <div className="muted small">Context: {m.ctx_reason}</div>}
+              {activity
+                .filter((a) => a.model === m.name)
+                .map((a) => (
+                  <ActivityRow key={a.id} a={a} />
+                ))}
+              <div className="run-stats">
+                <Stat k="Engine" v={m.engine === "mlx" ? "MLX" : "llama.cpp"} />
+                <Stat k="Memory" v={m.kv_bytes ? `${fmtBytes(m.size)} (${fmtBytes(m.kv_bytes)} KV)` : fmtBytes(m.size)} />
+                <Stat
+                  k="Context"
+                  v={
+                    m.engine === "mlx"
+                      ? `${m.context_length.toLocaleString()} max`
+                      : `${m.context_length.toLocaleString()}${m.ctx_auto ? " · auto" : ""}${m.cache_type && m.cache_type !== "f16" ? ` · ${m.cache_type} KV` : ""}`
+                  }
+                />
+                <Stat k="Slots" v={`${m.parallel} parallel`} />
+                <Stat k="Status" v={m.active_requests > 0 ? `${m.active_requests} active` : "idle"} />
+                <Stat k="Uptime" v={fmtDuration(m.uptime_secs)} />
+                <Stat k="Unloads in" v={m.expires_in_secs === null ? "never" : m.active_requests > 0 ? "—" : fmtDuration(m.expires_in_secs)} />
+                <Stat k="PID / port" v={`${m.pid ?? "?"} / ${m.port}`} />
+              </div>
+            </div>
+            )
+          ))}
+        </div>
+      </div>
+      {logsFor && <Logs model={logsFor} onClose={() => setLogsFor(null)} />}
+    </div>
+  );
+}
+
+/** One request in flight on a model: phase, prompt progress, speed. */
+export function ActivityRow({ a }: { a: Activity }) {
+  const label =
+    a.phase === "loading"
+      ? "Waiting for the model to load"
+      : a.phase === "queued"
+        ? "Queued — waiting for a free slot"
+        : a.phase === "processing"
+          ? a.progress_pct != null && (a.prompt_tokens ?? 0) >= 1024
+            ? `Processing prompt ${Math.floor(a.progress_pct)}%`
+            : "Reading prompt"
+          : `Generating · ${a.gen_tokens} tokens${a.tok_per_sec ? ` · ${a.tok_per_sec.toFixed(1)} tok/s` : ""}`;
+  return (
+    <div className="activity">
+      <div className="row gap small">
+        <i className={`live-dot ${a.phase === "generating" ? "" : "idle"}`} />
+        <span className="strong">{label}</span>
+        <span className="muted grow">
+          {a.client ? `${a.client} · ` : ""}
+          {a.endpoint} · {fmtDuration(a.elapsed_ms / 1000)}
+        </span>
+        {a.phase === "processing" && a.prompt_tokens ? <span className="faint num">{a.prompt_tokens.toLocaleString()} prompt tokens</span> : null}
+      </div>
+      {a.phase === "processing" && a.progress_pct != null && (a.prompt_tokens ?? 0) >= 1024 && (
+        <div className="progress">
+          <div style={{ width: `${a.progress_pct}%` }} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+function Stat({ k, v }: { k: string; v: string }) {
+  return (
+    <div>
+      <div className="muted small">{k}</div>
+      <div>{v}</div>
+    </div>
+  );
+}
+
+function Logs({ model, onClose }: { model: string; onClose: () => void }) {
+  const [lines, setLines] = useState<string[]>([]);
+  const ref = useRef<HTMLPreElement>(null);
+  useEffect(() => {
+    let alive = true;
+    const tick = () => api.logs(model, 400).then((l) => alive && setLines(l)).catch(() => {});
+    tick();
+    const t = setInterval(tick, 2000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [model]);
+  useEffect(() => {
+    if (ref.current) ref.current.scrollTop = ref.current.scrollHeight;
+  }, [lines]);
+  return (
+    <aside className="side-panel wide">
+      <div className="side-head">
+        <h3>Logs — {shortName(model)}</h3>
+        <button className="icon-btn" onClick={onClose}>
+          <X size={16} />
+        </button>
+      </div>
+      <pre className="codeblock logs" ref={ref}>
+        {lines.join("\n")}
+      </pre>
+    </aside>
+  );
+}

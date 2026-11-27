@@ -1,0 +1,15 @@
+//! Cranium engine: model store, Hugging Face client, llama-server process
+//! pool and the Ollama/OpenAI compatible HTTP API.
+
+pub mod api;
+pub mod config;
+pub mod gguf;
+pub mod hf;
+pub mod mlx;
+pub mod plan;
+pub mod public;
+pub mod remote;
+pub mod runner;
+pub mod sources;
+pub mod stats;
+pub mod store;

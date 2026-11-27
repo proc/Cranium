@@ -1,0 +1,934 @@
+//! Manages a pool of `llama-server` child processes, one per loaded model.
+//!
+//! * Models load lazily on first request and are routed by name.
+//! * Idle models are unloaded after their keep-alive expires.
+//! * The pool respects `max_loaded_models` and a memory budget, evicting
+//!   the least-recently-used idle model first.
+//! * In-flight requests hold a [`Lease`], so a busy model is never evicted.
+
+use crate::config::Config;
+use crate::store::{Manifest, Store};
+use anyhow::{Context, Result, anyhow, bail};
+use serde::Serialize;
+use std::collections::{HashMap, VecDeque};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::process::{Child, Command};
+
+const LOG_LINES: usize = 400;
+const LOAD_TIMEOUT: Duration = Duration::from_secs(900);
+
+#[derive(Debug, Clone, Default)]
+pub struct LoadOpts {
+    /// Requested per-request context size; reload if it differs from the running one.
+    pub num_ctx: Option<u32>,
+    /// `None` = use default; `Some(None)` = forever; `Some(Some(d))` = d.
+    pub keep_alive: Option<Option<Duration>>,
+    pub embedding: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Hash, Debug)]
+struct Key {
+    name: String,
+    embedding: bool,
+}
+
+pub struct Instance {
+    key: Key,
+    pub manifest: Manifest,
+    /// The `model` value this backend expects in requests.
+    pub model_id: String,
+    /// `llama.cpp` or `mlx`.
+    pub engine: &'static str,
+    /// How the context window / KV cache were chosen (llama.cpp models).
+    pub plan: Option<crate::plan::Plan>,
+    /// Estimated memory footprint (weights + KV cache + overhead).
+    pub mem_bytes: u64,
+    pub port: u16,
+    pub ctx: u32,
+    pub parallel: u32,
+    pub pid: Option<u32>,
+    child: Mutex<Option<Child>>,
+    loaded_at: Instant,
+    last_used: Mutex<Instant>,
+    keep_alive: Mutex<Option<Duration>>,
+    active: AtomicUsize,
+    logs: Arc<Mutex<VecDeque<String>>>,
+    /// Set when the GPU backend failed (e.g. out of memory); the process may
+    /// still be running but can't serve requests anymore.
+    broken: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Instance {
+    pub fn base_url(&self) -> String {
+        format!("http://127.0.0.1:{}", self.port)
+    }
+
+    fn expires_at(&self) -> Option<Instant> {
+        let ka = (*self.keep_alive.lock().unwrap())?;
+        Some(*self.last_used.lock().unwrap() + ka)
+    }
+
+    fn is_idle(&self) -> bool {
+        self.active.load(Ordering::SeqCst) == 0
+    }
+
+    fn alive(&self) -> bool {
+        if self.broken.load(Ordering::SeqCst) {
+            return false;
+        }
+        match self.child.lock().unwrap().as_mut() {
+            Some(c) => matches!(c.try_wait(), Ok(None)),
+            None => false,
+        }
+    }
+
+    fn kill(&self) {
+        if let Some(mut c) = self.child.lock().unwrap().take() {
+            let _ = c.start_kill();
+            tokio::spawn(async move {
+                let _ = c.wait().await;
+            });
+        }
+    }
+
+    pub fn recent_logs(&self, n: usize) -> Vec<String> {
+        let l = self.logs.lock().unwrap();
+        l.iter().skip(l.len().saturating_sub(n)).cloned().collect()
+    }
+}
+
+/// Holds a model "in use". Dropping it marks the request finished.
+pub struct Lease(Arc<Instance>);
+
+impl std::ops::Deref for Lease {
+    type Target = Instance;
+    fn deref(&self) -> &Instance {
+        &self.0
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        *self.0.last_used.lock().unwrap() = Instant::now();
+        self.0.active.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+#[derive(Serialize)]
+pub struct RunningModel {
+    pub name: String,
+    /// `loading` or `ready`.
+    pub state: &'static str,
+    pub engine: &'static str,
+    pub model: String,
+    /// Estimated total memory: weights + KV cache + overhead.
+    pub size: u64,
+    pub weights_bytes: u64,
+    pub kv_bytes: u64,
+    /// KV cache precision (`f16`, `q8_0`); None for MLX.
+    pub cache_type: Option<String>,
+    /// Context chosen automatically from free memory.
+    pub ctx_auto: bool,
+    pub ctx_reason: Option<String>,
+    pub digest: String,
+    pub context_length: u32,
+    pub parallel: u32,
+    pub embedding: bool,
+    pub pid: Option<u32>,
+    pub port: u16,
+    pub active_requests: usize,
+    pub uptime_secs: u64,
+    /// Seconds until unload; None = never.
+    pub expires_in_secs: Option<i64>,
+    pub details: crate::store::Details,
+}
+
+pub struct Runner {
+    /// Models currently being loaded: name → (started, estimated bytes).
+    loading: Mutex<HashMap<String, (Instant, u64)>>,
+    /// Out-of-memory crashes per model; each halves its automatic context.
+    oom: Mutex<HashMap<String, u32>>,
+    cfg: Config,
+    store: Store,
+    instances: Mutex<HashMap<Key, Arc<Instance>>>,
+    load_lock: tokio::sync::Mutex<()>,
+    http: reqwest::Client,
+    total_memory: u64,
+}
+
+impl Runner {
+    pub fn new(cfg: Config, store: Store) -> Arc<Self> {
+        let r = Arc::new(Self {
+            loading: Mutex::new(HashMap::new()),
+            oom: Mutex::new(HashMap::new()),
+            cfg,
+            store,
+            instances: Mutex::new(HashMap::new()),
+            load_lock: tokio::sync::Mutex::new(()),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(5))
+                .build()
+                .unwrap(),
+            total_memory: system_memory().unwrap_or(16 << 30),
+        });
+        let weak = Arc::downgrade(&r);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                match weak.upgrade() {
+                    Some(r) => r.reap(),
+                    None => break,
+                }
+            }
+        });
+        r
+    }
+
+    pub fn total_memory(&self) -> u64 {
+        self.total_memory
+    }
+
+    pub fn config(&self) -> &Config {
+        &self.cfg
+    }
+
+    pub fn store(&self) -> &Store {
+        &self.store
+    }
+
+    /// Get a running instance for `name`, loading it if necessary.
+    pub async fn acquire(&self, name: &str, opts: LoadOpts) -> Result<Lease> {
+        let manifest = self.store.resolve(name)?;
+        let embedding = opts.embedding || manifest.details.embedding;
+        let key = Key {
+            name: manifest.name.clone(),
+            embedding,
+        };
+
+        if let Some(lease) = self.try_existing(&key, &manifest, &opts) {
+            return Ok(lease);
+        }
+        let _guard = self.load_lock.lock().await;
+        if let Some(lease) = self.try_existing(&key, &manifest, &opts) {
+            return Ok(lease);
+        }
+        // A stale or mismatched instance for this key? Drop it.
+        if let Some(old) = self.instances.lock().unwrap().remove(&key) {
+            tracing::info!("reloading {} (context or model changed)", key.name);
+            old.kill();
+        }
+        let plan = self.plan_for(&manifest, &opts, embedding);
+        let need = plan.as_ref().map_or(manifest.size, |p| p.total_bytes());
+        self.make_room(&manifest, need);
+        self.loading
+            .lock()
+            .unwrap()
+            .insert(key.name.clone(), (Instant::now(), need));
+        let spawned = self.spawn(key.clone(), manifest, &opts, plan).await;
+        self.loading.lock().unwrap().remove(&key.name);
+        let inst = Arc::new(spawned?);
+        inst.active.fetch_add(1, Ordering::SeqCst);
+        self.instances.lock().unwrap().insert(key, inst.clone());
+        Ok(Lease(inst))
+    }
+
+    fn try_existing(&self, key: &Key, m: &Manifest, opts: &LoadOpts) -> Option<Lease> {
+        let map = self.instances.lock().unwrap();
+        let inst = map.get(key)?;
+        if !inst.alive()
+            || inst.manifest.digest != m.digest
+            || inst.manifest.params.extra_args != m.params.extra_args
+            || inst.manifest.params.load != m.params.load
+            || inst.manifest.params.num_ctx != m.params.num_ctx
+        {
+            return None;
+        }
+        if let Some(want) = opts.num_ctx
+            && want != inst.ctx
+            && inst.engine != "mlx"
+        {
+            return None;
+        }
+        if let Some(ka) = opts.keep_alive {
+            *inst.keep_alive.lock().unwrap() = ka;
+        }
+        inst.active.fetch_add(1, Ordering::SeqCst);
+        *inst.last_used.lock().unwrap() = Instant::now();
+        Some(Lease(inst.clone()))
+    }
+
+    /// Evict idle models (LRU first) until the new one fits.
+    /// Memory Cranium lets models use in total.
+    pub fn budget(&self) -> u64 {
+        self.total_memory * 3 / 4
+    }
+
+    /// Decide context window and KV cache type for a llama.cpp model.
+    pub fn plan_for(
+        &self,
+        m: &Manifest,
+        opts: &LoadOpts,
+        embedding: bool,
+    ) -> Option<crate::plan::Plan> {
+        if m.is_mlx() {
+            return None;
+        }
+        let info = m.gguf().ok();
+        let model_max = m
+            .details
+            .context_length
+            .unwrap_or(4096)
+            .min(u32::MAX as u64) as u32;
+        let requested = opts
+            .num_ctx
+            .or(m.params.num_ctx)
+            .or((self.cfg.default_ctx > 0).then_some(self.cfg.default_ctx));
+        // Memory this model can actually get: our budget minus busy models,
+        // and no more than what's free right now (plus idle models we'd evict).
+        let (mut busy, mut idle) = (0u64, 0u64);
+        for i in self
+            .instances
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|i| i.manifest.name != m.name)
+        {
+            if i.is_idle() {
+                idle += i.mem_bytes
+            } else {
+                busy += i.mem_bytes
+            }
+        }
+        let mut budget = self.budget().saturating_sub(busy);
+        if let Some(avail) = available_memory() {
+            budget = budget.min((avail + idle).saturating_sub(2 << 30));
+        }
+        let ooms = self.oom.lock().unwrap().get(&m.name).copied().unwrap_or(0);
+        let auto_max = if embedding {
+            self.cfg.max_auto_ctx.min(8192)
+        } else {
+            self.cfg.max_auto_ctx
+        };
+        let auto_max = (auto_max >> ooms.min(5)).max(4096);
+        let mut p = crate::plan::plan(crate::plan::Inputs {
+            info: info.as_ref(),
+            weights: m.size,
+            model_max,
+            budget,
+            requested,
+            auto_max,
+            allow_q8: m
+                .params
+                .load
+                .flash_attn
+                .as_deref()
+                .unwrap_or(&self.cfg.flash_attn)
+                != "off",
+            kv_types: match (&m.params.load.cache_type_k, &m.params.load.cache_type_v) {
+                (None, None) => None,
+                (k, v) => Some((
+                    k.clone().unwrap_or_else(|| "f16".into()),
+                    v.clone().unwrap_or_else(|| "f16".into()),
+                )),
+            },
+        });
+        if ooms > 0 && p.auto {
+            p.reason
+                .push_str(" — reduced after running out of GPU memory");
+        }
+        Some(p)
+    }
+
+    fn make_room(&self, incoming: &Manifest, need: u64) {
+        let budget = self.budget();
+        let mut map = self.instances.lock().unwrap();
+        loop {
+            let used: u64 = map.values().map(|i| i.mem_bytes).sum();
+            let too_many = map.len() >= self.cfg.max_loaded_models.max(1);
+            let too_big = used + need > budget;
+            if !too_many && !too_big {
+                break;
+            }
+            let victim = map
+                .values()
+                .filter(|i| i.is_idle())
+                .min_by_key(|i| *i.last_used.lock().unwrap())
+                .map(|i| i.key.clone());
+            match victim {
+                Some(k) => {
+                    let i = map.remove(&k).unwrap();
+                    tracing::info!("evicting {} to make room for {}", k.name, incoming.name);
+                    i.kill();
+                }
+                None => {
+                    tracing::warn!(
+                        "all loaded models are busy; loading {} over budget",
+                        incoming.name
+                    );
+                    break;
+                }
+            }
+        }
+    }
+
+    async fn spawn(
+        &self,
+        key: Key,
+        manifest: Manifest,
+        opts: &LoadOpts,
+        plan: Option<crate::plan::Plan>,
+    ) -> Result<Instance> {
+        let port = free_port()?;
+        let mlx = manifest.is_mlx();
+        let (bin, args, ctx, parallel, model_id, engine) = if mlx {
+            if key.embedding {
+                bail!(
+                    "{} is an MLX model; Cranium runs MLX models for chat only",
+                    manifest.name
+                );
+            }
+            let bin = crate::mlx::server_bin(&self.cfg).ok_or_else(|| {
+                anyhow!(
+                    "{} is an MLX model and the MLX runtime isn't installed. Install it from Settings, or run `cranium setup mlx`",
+                    manifest.name
+                )
+            })?;
+            let dir = manifest.primary().display().to_string();
+            let mut args: Vec<String> = vec![
+                "--model".into(),
+                dir.clone(),
+                "--host".into(),
+                "127.0.0.1".into(),
+                "--port".into(),
+                port.to_string(),
+                // mlx-lm's default cap is 512 tokens; requests can still lower it.
+                "--max-tokens".into(),
+                "32768".into(),
+                "--log-level".into(),
+                "INFO".into(),
+            ];
+            let ls = &manifest.params.load;
+            if let Some(n) = ls.mlx_max_tokens
+                && let Some(i) = args.iter().position(|a| a == "--max-tokens")
+            {
+                args[i + 1] = n.to_string();
+            }
+            if let Some(b) = ls.mlx_kv_bits {
+                args.extend(["--kv-bits".into(), b.to_string()]);
+            }
+            if let Some(p) = ls.mlx_prefill_step {
+                args.extend(["--prefill-step-size".into(), p.to_string()]);
+            }
+            args.extend(crate::mlx::sampling_args(manifest.primary()));
+            args.extend(manifest.params.extra_args.iter().cloned());
+            let ctx = manifest.details.context_length.unwrap_or(0) as u32;
+            (bin, args, ctx, 1, dir, "mlx")
+        } else {
+            let bin = self.cfg.llama_server_bin()?;
+            let plan = plan.as_ref().expect("llama.cpp models always get a plan");
+            let ctx = plan.ctx;
+            let ls = &manifest.params.load;
+            let parallel = if key.embedding {
+                1
+            } else {
+                ls.parallel.unwrap_or(self.cfg.parallel).max(1)
+            };
+            let mut args: Vec<String> = vec![
+                "-m".into(),
+                manifest.primary().display().to_string(),
+                "--host".into(),
+                "127.0.0.1".into(),
+                "--port".into(),
+                port.to_string(),
+                "--alias".into(),
+                manifest.name.clone(),
+                "-c".into(),
+                ctx.to_string(),
+                "-np".into(),
+                parallel.to_string(),
+                // One shared KV pool: a single request can use the whole window.
+                "--kv-unified".into(),
+                "-fa".into(),
+                ls.flash_attn
+                    .clone()
+                    .unwrap_or_else(|| self.cfg.flash_attn.clone()),
+                "--jinja".into(),
+                "--no-webui".into(),
+                "--metrics".into(),
+            ];
+            // 999 = automatic: let llama.cpp's --fit place layers by free VRAM.
+            let ngl = ls.gpu_layers.unwrap_or(self.cfg.gpu_layers);
+            if ngl != 999 {
+                args.extend(["-ngl".into(), ngl.to_string()]);
+            }
+            let mut opt = |flag: &str, v: Option<String>| {
+                if let Some(v) = v {
+                    args.extend([flag.to_string(), v]);
+                }
+            };
+            opt("-ctk", ls.cache_type_k.clone());
+            opt("-ctv", ls.cache_type_v.clone());
+            opt("-b", ls.batch_size.map(|v| v.to_string()));
+            opt("-ub", ls.ubatch_size.map(|v| v.to_string()));
+            opt("-t", ls.threads.map(|v| v.to_string()));
+            opt("-tb", ls.threads_batch.map(|v| v.to_string()));
+            opt(
+                "-ncmoe",
+                ls.n_cpu_moe.filter(|n| *n > 0).map(|v| v.to_string()),
+            );
+            opt("--load-mode", ls.load_mode.clone().filter(|m| m != "auto"));
+            opt("--rope-scaling", ls.rope_scaling.clone());
+            opt("--rope-freq-base", ls.rope_freq_base.map(|v| v.to_string()));
+            opt(
+                "--rope-freq-scale",
+                ls.rope_freq_scale.map(|v| v.to_string()),
+            );
+            opt("--yarn-orig-ctx", ls.yarn_orig_ctx.map(|v| v.to_string()));
+            if ls.swa_full == Some(true) {
+                args.push("--swa-full".into());
+            }
+            let user_sets_cache = ls.cache_type_k.is_some()
+                || ls.cache_type_v.is_some()
+                || self
+                    .cfg
+                    .extra_args
+                    .iter()
+                    .chain(&manifest.params.extra_args)
+                    .any(|a| {
+                        matches!(
+                            a.as_str(),
+                            "-ctk" | "-ctv" | "--cache-type-k" | "--cache-type-v"
+                        )
+                    });
+            if plan.cache_auto && plan.cache_type != "f16" && !user_sets_cache {
+                args.extend([
+                    "-ctk".into(),
+                    plan.cache_type.clone(),
+                    "-ctv".into(),
+                    plan.cache_type.clone(),
+                ]);
+            }
+            if key.embedding {
+                args.push("--embedding".into());
+            } else if let Some(mm) = &manifest.mmproj {
+                args.push("--mmproj".into());
+                args.push(mm.display().to_string());
+            }
+            args.extend(self.cfg.extra_args.iter().cloned());
+            args.extend(manifest.params.extra_args.iter().cloned());
+            (bin, args, ctx, parallel, manifest.name.clone(), "llama.cpp")
+        };
+
+        match &plan {
+            Some(p) => tracing::info!(
+                "loading {} with {engine}: {} on port {port}",
+                manifest.name,
+                p.reason
+            ),
+            None => tracing::info!(
+                "loading {} with {engine} (ctx {ctx} × {parallel}) on port {port}",
+                manifest.name
+            ),
+        }
+        let mem_bytes = plan.as_ref().map_or(manifest.size, |p| p.total_bytes());
+        tracing::debug!("{} {}", bin.display(), args.join(" "));
+
+        let log_path = log_file(&manifest.name);
+        let mut cmd = Command::new(&bin);
+        cmd.args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flash from the GUI app
+        let mut child = cmd
+            .spawn()
+            .with_context(|| format!("starting {}", bin.display()))?;
+        let pid = child.id();
+
+        let logs = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_LINES)));
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        for pipe in [
+            child
+                .stdout
+                .take()
+                .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+            child
+                .stderr
+                .take()
+                .map(|p| Box::new(p) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let logs = logs.clone();
+            let log_path = log_path.clone();
+            let broken = broken.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncWriteExt;
+                let mut file = tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&log_path)
+                    .await
+                    .ok();
+                let mut lines = BufReader::new(pipe).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(f) = file.as_mut() {
+                        let _ = f.write_all(format!("{line}\n").as_bytes()).await;
+                    }
+                    // Metal/CUDA out of memory, or a backend that can't recover.
+                    if line.contains("ErrorOutOfMemory")
+                        || line.contains("backend is in error state")
+                        || line.contains("CUDA error: out of memory")
+                    {
+                        broken.store(true, Ordering::SeqCst);
+                    }
+                    let mut l = logs.lock().unwrap();
+                    if l.len() == LOG_LINES {
+                        l.pop_front();
+                    }
+                    l.push_back(line);
+                }
+            });
+        }
+
+        let inst = Instance {
+            key,
+            model_id,
+            engine,
+            plan,
+            mem_bytes,
+            port,
+            ctx,
+            parallel,
+            pid,
+            child: Mutex::new(Some(child)),
+            loaded_at: Instant::now(),
+            last_used: Mutex::new(Instant::now()),
+            keep_alive: Mutex::new(opts.keep_alive.unwrap_or_else(|| {
+                match manifest.params.load.keep_alive_secs {
+                    Some(s) => crate::config::parse_keep_alive_secs(s),
+                    None => self.cfg.keep_alive(),
+                }
+            })),
+            active: AtomicUsize::new(0),
+            logs,
+            broken,
+            manifest,
+        };
+
+        let started = Instant::now();
+        let health = format!("{}/health", inst.base_url());
+        loop {
+            if !inst.alive() {
+                tokio::time::sleep(Duration::from_millis(100)).await; // let log readers drain
+                bail!(
+                    "{} exited while loading {}:\n{}",
+                    if mlx { "mlx-lm" } else { "llama-server" },
+                    inst.manifest.name,
+                    inst.recent_logs(15).join("\n")
+                );
+            }
+            if let Ok(r) = self.http.get(&health).send().await
+                && r.status().is_success()
+            {
+                break;
+            }
+            if started.elapsed() > LOAD_TIMEOUT {
+                inst.kill();
+                bail!("timed out loading {}", inst.manifest.name);
+            }
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        if mlx {
+            self.warm_up(&inst).await?;
+        }
+        tracing::info!(
+            "{} ready in {:.1}s",
+            inst.manifest.name,
+            started.elapsed().as_secs_f32()
+        );
+        Ok(inst)
+    }
+
+    /// mlx-lm loads weights on the first request; do that now so loading
+    /// errors surface here (with logs) and "loading" means loaded.
+    async fn warm_up(&self, inst: &Instance) -> Result<()> {
+        let client = reqwest::Client::builder().timeout(LOAD_TIMEOUT).build()?;
+        let body = serde_json::json!({
+            "model": inst.model_id,
+            "messages": [{ "role": "user", "content": "hi" }],
+            "max_tokens": 1,
+            "stream": false,
+        });
+        let res = client
+            .post(format!("{}/v1/chat/completions", inst.base_url()))
+            .json(&body)
+            .send()
+            .await;
+        let failed = match res {
+            Ok(r) if r.status().is_success() => None,
+            Ok(r) => Some(format!(
+                "HTTP {}: {}",
+                r.status(),
+                r.text().await.unwrap_or_default()
+            )),
+            Err(e) => Some(e.to_string()),
+        };
+        if let Some(why) = failed {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            inst.kill();
+            bail!(
+                "mlx-lm exited while loading {} ({why}):\n{}",
+                inst.manifest.name,
+                inst.recent_logs(15).join("\n")
+            );
+        }
+        Ok(())
+    }
+
+    /// Unload expired or crashed instances.
+    fn reap(&self) {
+        let now = Instant::now();
+        let mut map = self.instances.lock().unwrap();
+        map.retain(|k, i| {
+            if !i.alive() {
+                if i.broken.load(Ordering::SeqCst) {
+                    let n = {
+                        let mut o = self.oom.lock().unwrap();
+                        let e = o.entry(k.name.clone()).or_insert(0);
+                        *e += 1;
+                        *e
+                    };
+                    tracing::warn!("{} ran out of GPU memory; restarting it with a smaller context next time (×{n})", k.name);
+                } else {
+                    tracing::warn!("{} exited unexpectedly:\n{}", k.name, i.recent_logs(10).join("\n"));
+                }
+                i.kill();
+                return false;
+            }
+            let expired = i.is_idle() && i.expires_at().is_some_and(|t| t <= now);
+            if expired {
+                tracing::info!("unloading idle model {}", k.name);
+                i.kill();
+            }
+            !expired
+        });
+    }
+
+    /// Unload a model now (all modes). Returns whether anything was running.
+    pub fn unload(&self, name: &str) -> bool {
+        let resolved = self
+            .store
+            .resolve(name)
+            .map(|m| m.name)
+            .unwrap_or_else(|_| name.to_string());
+        let mut map = self.instances.lock().unwrap();
+        let keys: Vec<Key> = map.keys().filter(|k| k.name == resolved).cloned().collect();
+        for k in &keys {
+            if let Some(i) = map.remove(k) {
+                i.kill();
+            }
+        }
+        !keys.is_empty()
+    }
+
+    pub fn shutdown(&self) {
+        for (_, i) in self.instances.lock().unwrap().drain() {
+            i.kill();
+        }
+    }
+
+    pub fn running(&self) -> Vec<RunningModel> {
+        let now = Instant::now();
+        let map = self.instances.lock().unwrap();
+        let mut v: Vec<_> = map
+            .values()
+            .map(|i| RunningModel {
+                name: i.manifest.name.clone(),
+                state: "ready",
+                engine: i.engine,
+                model: i.manifest.name.clone(),
+                size: i.mem_bytes,
+                weights_bytes: i.manifest.size,
+                kv_bytes: i.plan.as_ref().map_or(0, |p| p.kv_bytes),
+                cache_type: i.plan.as_ref().map(|p| p.cache_type.clone()),
+                ctx_auto: i.plan.as_ref().is_some_and(|p| p.auto),
+                ctx_reason: i.plan.as_ref().map(|p| p.reason.clone()),
+                digest: i.manifest.digest.clone(),
+                context_length: i.ctx,
+                parallel: i.parallel,
+                embedding: i.key.embedding,
+                pid: i.pid,
+                port: i.port,
+                active_requests: i.active.load(Ordering::SeqCst),
+                uptime_secs: i.loaded_at.elapsed().as_secs(),
+                expires_in_secs: if i.is_idle() {
+                    i.expires_at()
+                        .map(|t| t.saturating_duration_since(now).as_secs() as i64)
+                } else {
+                    (*i.keep_alive.lock().unwrap()).map(|d| d.as_secs() as i64)
+                },
+                details: i.manifest.details.clone(),
+            })
+            .collect();
+        for (name, (since, bytes)) in self.loading.lock().unwrap().iter() {
+            if v.iter().any(|r| &r.name == name) {
+                continue;
+            }
+            v.push(RunningModel {
+                name: name.clone(),
+                state: "loading",
+                engine: "",
+                model: name.clone(),
+                size: *bytes,
+                weights_bytes: 0,
+                kv_bytes: 0,
+                cache_type: None,
+                ctx_auto: false,
+                ctx_reason: None,
+                digest: String::new(),
+                context_length: 0,
+                parallel: 0,
+                embedding: false,
+                pid: None,
+                port: 0,
+                active_requests: 0,
+                uptime_secs: since.elapsed().as_secs(),
+                expires_in_secs: None,
+                details: Default::default(),
+            });
+        }
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    pub fn logs(&self, name: &str, n: usize) -> Result<Vec<String>> {
+        let resolved = self.store.resolve(name)?.name;
+        let map = self.instances.lock().unwrap();
+        if let Some(i) = map.values().find(|i| i.manifest.name == resolved) {
+            return Ok(i.recent_logs(n));
+        }
+        let p = log_file(&resolved);
+        let s = std::fs::read_to_string(&p).map_err(|_| anyhow!("no logs for {resolved}"))?;
+        let lines: Vec<String> = s.lines().map(str::to_string).collect();
+        Ok(lines[lines.len().saturating_sub(n)..].to_vec())
+    }
+}
+
+fn log_file(name: &str) -> PathBuf {
+    let dir = crate::config::home().join("logs");
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("{}.log", name.replace(['/', ':'], "_")))
+}
+
+fn free_port() -> Result<u16> {
+    let l = std::net::TcpListener::bind("127.0.0.1:0")?;
+    Ok(l.local_addr()?.port())
+}
+
+/// Memory that could be used right now without swapping: free plus
+/// reclaimable (inactive/purgeable file cache). None where we can't tell.
+pub fn available_memory() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("vm_stat").output().ok()?;
+        let text = String::from_utf8_lossy(&out.stdout);
+        let page: u64 = text
+            .split("page size of ")
+            .nth(1)?
+            .split_whitespace()
+            .next()?
+            .parse()
+            .ok()?;
+        let pages = |key: &str| -> u64 {
+            text.lines()
+                .find(|l| l.starts_with(key))
+                .and_then(|l| l.split(':').nth(1))
+                .and_then(|v| v.trim().trim_end_matches('.').parse().ok())
+                .unwrap_or(0)
+        };
+        Some(
+            (pages("Pages free")
+                + pages("Pages inactive")
+                + pages("Pages speculative")
+                + pages("Pages purgeable"))
+                * page,
+        )
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb: u64 = s
+            .lines()
+            .find(|l| l.starts_with("MemAvailable:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()?;
+        Some(kb * 1024)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        None
+    }
+}
+
+fn system_memory() -> Option<u64> {
+    #[cfg(target_os = "macos")]
+    {
+        let out = std::process::Command::new("sysctl")
+            .args(["-n", "hw.memsize"])
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let s = std::fs::read_to_string("/proc/meminfo").ok()?;
+        let kb: u64 = s
+            .lines()
+            .find(|l| l.starts_with("MemTotal:"))?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()?;
+        Some(kb * 1024)
+    }
+    #[cfg(windows)]
+    {
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory",
+            ])
+            .creation_flags_no_window()
+            .output()
+            .ok()?;
+        String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    {
+        None
+    }
+}
+
+#[cfg(windows)]
+trait NoWindow {
+    fn creation_flags_no_window(&mut self) -> &mut Self;
+}
+
+#[cfg(windows)]
+impl NoWindow for std::process::Command {
+    fn creation_flags_no_window(&mut self) -> &mut Self {
+        use std::os::windows::process::CommandExt;
+        self.creation_flags(0x0800_0000)
+    }
+}

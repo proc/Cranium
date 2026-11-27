@@ -1,0 +1,109 @@
+import { useEffect, useState } from "react";
+import { Activity, Download, Gauge, Library, MessageSquare, Settings as SettingsIcon } from "lucide-react";
+import { EngineInfo, api, initEngine } from "./api";
+import { loadChats, refreshModels, useStore } from "./store";
+import Chat from "./views/Chat";
+import Models from "./views/Models";
+import Discover from "./views/Discover";
+import Running from "./views/Running";
+import Settings from "./views/Settings";
+import Stats from "./views/Stats";
+
+export type View = "chat" | "models" | "discover" | "running" | "stats" | "settings";
+
+export default function App() {
+  const [view, setView] = useState<View>("chat");
+  const [engine, setEngine] = useState<EngineInfo | null>(null);
+  const [fatal, setFatal] = useState<string | null>(null);
+  const [llamaMissing, setLlamaMissing] = useState<string | null>(null);
+  const activePulls = useStore((s) => Object.values(s.pulls).filter((p) => !p.done).length);
+  const running = useRunningCount(!!engine && !fatal);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const e = await initEngine();
+        setEngine(e);
+        if (e.error) {
+          setFatal(e.error);
+          return;
+        }
+        await Promise.all([loadChats(), refreshModels()]);
+        const cfg = await api.config();
+        setLlamaMissing(cfg.llama_server_resolved ? null : (cfg.install_hint ?? "brew install llama.cpp"));
+      } catch (err: any) {
+        setFatal(`Can't reach the Cranium engine: ${err?.message ?? err}`);
+      }
+    })();
+  }, []);
+
+  if (!engine) return <div className="boot">Starting Cranium…</div>;
+
+  const nav: { id: View; icon: React.ReactNode; label: string; badge?: number }[] = [
+    { id: "chat", icon: <MessageSquare size={19} />, label: "Chat" },
+    { id: "models", icon: <Library size={19} />, label: "Models" },
+    { id: "discover", icon: <Download size={19} />, label: "Discover", badge: activePulls },
+    { id: "running", icon: <Activity size={19} />, label: "Running", badge: running },
+    { id: "stats", icon: <Gauge size={19} />, label: "Stats" },
+  ];
+
+  return (
+    <div className="app">
+      <nav className="rail" data-tauri-drag-region>
+        <div className="rail-spacer" data-tauri-drag-region />
+        {nav.map((n) => (
+          <button key={n.id} className={`rail-btn ${view === n.id ? "on" : ""}`} onClick={() => setView(n.id)} title={n.label}>
+            {n.icon}
+            <span>{n.label}</span>
+            {!!n.badge && <i className="badge">{n.badge}</i>}
+          </button>
+        ))}
+        <div style={{ flex: 1 }} data-tauri-drag-region />
+        <button className={`rail-btn ${view === "settings" ? "on" : ""}`} onClick={() => setView("settings")} title="Settings">
+          <SettingsIcon size={19} />
+          <span>Settings</span>
+        </button>
+      </nav>
+      <main className="main">
+        {fatal ? (
+          <div className="fatal">
+            <h2>Engine problem</h2>
+            <pre>{fatal}</pre>
+            <p>Check Settings, or run <code>cranium serve</code> in a terminal to see detailed logs.</p>
+          </div>
+        ) : (
+          <>
+            {llamaMissing && (
+              <div className="banner warn">
+                llama.cpp's <code>llama-server</code> wasn't found. Install it with <code>{llamaMissing}</code>, then restart Cranium, or set its path in
+                <button className="link" onClick={() => setView("settings")}>Settings</button>.
+              </div>
+            )}
+            {view === "chat" && <Chat go={setView} />}
+            {view === "models" && <Models go={setView} />}
+            {view === "discover" && <Discover go={setView} />}
+            {view === "running" && <Running />}
+            {view === "stats" && <Stats />}
+            {view === "settings" && <Settings engine={engine} />}
+          </>
+        )}
+      </main>
+    </div>
+  );
+}
+
+function useRunningCount(enabled: boolean) {
+  const [n, setN] = useState(0);
+  useEffect(() => {
+    if (!enabled) return;
+    let alive = true;
+    const tick = () => api.ps().then((r) => alive && setN(r.length)).catch(() => {});
+    tick();
+    const t = setInterval(tick, 3000);
+    return () => {
+      alive = false;
+      clearInterval(t);
+    };
+  }, [enabled]);
+  return n;
+}

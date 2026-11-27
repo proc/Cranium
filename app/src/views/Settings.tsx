@@ -1,0 +1,181 @@
+import { useEffect, useState } from "react";
+import MlxRuntime from "../components/MlxRuntime";
+import { CheckCircle2, FolderOpen, XCircle } from "lucide-react";
+import { Config, EngineInfo, api, fmtBytes, reveal } from "../api";
+import Sources from "../components/Sources";
+import RemoteAccess from "../components/RemoteAccess";
+
+export default function Settings({ engine }: { engine: EngineInfo }) {
+  const [cfg, setCfg] = useState<Config | null>(null);
+  const [saved, setSaved] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    api.config().then(setCfg).catch((e) => setError(e.message));
+  }, []);
+
+  if (!cfg) return <div className="page">{error ? <div className="banner err">{error}</div> : <div className="muted pad">Loading…</div>}</div>;
+
+  const up = (patch: Partial<Config>) => {
+    setCfg({ ...cfg, ...patch });
+    setSaved(null);
+  };
+
+  const save = async () => {
+    try {
+      // Keep server/source edits made in the section above.
+      const fresh = await api.config();
+      const r = await api.saveConfig({ ...cfg, servers: fresh.servers, public: fresh.public, import_ollama: fresh.import_ollama, import_lmstudio: fresh.import_lmstudio, import_omlx: fresh.import_omlx, autodetect_servers: fresh.autodetect_servers });
+      setSaved(r.restart_required ? "Saved. Restart Cranium to apply engine changes." : "Saved.");
+      setError(null);
+    } catch (e: any) {
+      setError(e.message);
+    }
+  };
+
+  return (
+    <div className="page narrow">
+      <header className="page-head" data-tauri-drag-region>
+        <h1>Settings</h1>
+      </header>
+
+      <section className="settings-section">
+        <h3>Engine</h3>
+        <div className="status-line">
+          {cfg.llama_server_resolved ? <CheckCircle2 size={16} className="ok" /> : <XCircle size={16} className="bad" />}
+          <span>{cfg.llama_server_resolved ? <>llama-server found at <code>{cfg.llama_server_resolved}</code></> : "llama-server not found"}</span>
+        </div>
+        <div className="status-line">
+          <CheckCircle2 size={16} className="ok" />
+          <span>
+            API at <code>{engine.url}</code> — {engine.embedded ? "running inside this app" : "attached to an external cranium daemon"}
+          </span>
+        </div>
+        {cfg.mlx?.supported && <MlxRuntime info={cfg.mlx} onChange={() => api.config().then(setCfg)} />}
+        <p className="muted small">
+          Point any Ollama client at <code>{engine.url}</code>, or OpenAI clients at <code>{engine.url}/v1</code>.
+        </p>
+        <label className="field">
+          <span>llama-server path</span>
+          <input className="mono" placeholder="Auto-detect from PATH" value={cfg.llama_server ?? ""} onChange={(e) => up({ llama_server: e.target.value || null })} />
+        </label>
+        <label className="field">
+          <span>Listen address</span>
+          <input className="mono" value={cfg.host} onChange={(e) => up({ host: e.target.value })} />
+          <small className="muted">Use 127.0.0.1:11434 to replace Ollama for existing tools.</small>
+        </label>
+      </section>
+
+      <Sources />
+
+      <RemoteAccess />
+
+      <section className="settings-section">
+        <h3>Performance</h3>
+        <div className="grid2">
+          <label className="field">
+            <span>Context window</span>
+            <select value={cfg.default_ctx} onChange={(e) => up({ default_ctx: Number(e.target.value) })}>
+              <option value={0}>Automatic — fit to free memory</option>
+              {[4096, 8192, 16384, 32768, 65536, 131072].map((n) => (
+                <option key={n} value={n}>
+                  {n.toLocaleString()} tokens
+                </option>
+              ))}
+            </select>
+            <small className="muted">
+              {cfg.default_ctx === 0
+                ? "Sized per model from its architecture and the memory left after its weights; switches to an 8-bit KV cache when space is tight."
+                : "Used for every model unless the model or request sets its own."}
+            </small>
+          </label>
+          {cfg.default_ctx === 0 && (
+            <label className="field">
+              <span>Automatic context limit</span>
+              <select value={cfg.max_auto_ctx} onChange={(e) => up({ max_auto_ctx: Number(e.target.value) })}>
+                {[32768, 65536, 131072, 262144, 1048576].map((n) => (
+                  <option key={n} value={n}>
+                    {n >= 1048576 ? "1M" : `${n / 1024}k`} tokens
+                  </option>
+                ))}
+              </select>
+              <small className="muted">Bigger windows reserve more memory for every loaded model.</small>
+            </label>
+          )}
+          <label className="field">
+            <span>GPU layers</span>
+            <input type="number" value={cfg.gpu_layers} onChange={(e) => up({ gpu_layers: Number(e.target.value) })} />
+            <small className="muted">999 = automatic (llama.cpp fits layers to free GPU memory)</small>
+          </label>
+          <label className="field">
+            <span>Parallel requests per model</span>
+            <input type="number" min={1} value={cfg.parallel} onChange={(e) => up({ parallel: Number(e.target.value) })} />
+          </label>
+          <label className="field">
+            <span>Flash attention</span>
+            <select value={cfg.flash_attn} onChange={(e) => up({ flash_attn: e.target.value })}>
+              <option value="auto">Auto</option>
+              <option value="on">On</option>
+              <option value="off">Off</option>
+            </select>
+          </label>
+          <label className="field">
+            <span>Max loaded models</span>
+            <input type="number" min={1} value={cfg.max_loaded_models} onChange={(e) => up({ max_loaded_models: Number(e.target.value) })} />
+          </label>
+          <label className="field">
+            <span>Unload idle models after</span>
+            <select value={cfg.keep_alive_secs} onChange={(e) => up({ keep_alive_secs: Number(e.target.value) })}>
+              <option value={60}>1 minute</option>
+              <option value={300}>5 minutes</option>
+              <option value={900}>15 minutes</option>
+              <option value={3600}>1 hour</option>
+              <option value={-1}>Never</option>
+            </select>
+          </label>
+        </div>
+        <label className="field">
+          <span>Extra llama-server flags (all models)</span>
+          <input
+            className="mono"
+            placeholder="e.g. --cache-type-k q8_0 --cache-type-v q8_0"
+            value={cfg.extra_args.join(" ")}
+            onChange={(e) => up({ extra_args: e.target.value.trim() ? e.target.value.split(/\s+/) : [] })}
+          />
+        </label>
+        {cfg.system_memory ? <p className="muted small">System memory: {fmtBytes(cfg.system_memory)}. Models are evicted beyond 75% of it.</p> : null}
+      </section>
+
+      <section className="settings-section">
+        <h3>Hugging Face</h3>
+        <label className="field">
+          <span>Access token</span>
+          <input type="password" placeholder="hf_… (needed only for gated models)" value={cfg.hf_token ?? ""} onChange={(e) => up({ hf_token: e.target.value })} />
+          <small className="muted">Also read from HF_TOKEN or `huggingface-cli login`.</small>
+        </label>
+      </section>
+
+      <section className="settings-section">
+        <h3>Storage</h3>
+        <div className="row gap wrap">
+          <button className="btn sm" onClick={() => cfg.models_dir && reveal(cfg.models_dir)}>
+            <FolderOpen size={14} /> Models folder
+          </button>
+          <button className="btn sm" onClick={() => cfg.home && reveal(cfg.home)}>
+            <FolderOpen size={14} /> Cranium folder
+          </button>
+        </div>
+        <p className="muted small mono">{cfg.models_dir}</p>
+      </section>
+
+      <div className="save-bar">
+        {error && <span className="err small">{error}</span>}
+        {saved && <span className="muted small">{saved}</span>}
+        <button className="btn primary" onClick={save}>
+          Save settings
+        </button>
+      </div>
+      <p className="muted small center">Cranium {engine.version}</p>
+    </div>
+  );
+}

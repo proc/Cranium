@@ -1,0 +1,372 @@
+// Client for the Cranium engine HTTP API (Ollama-compatible + extras).
+
+import { invoke } from "@tauri-apps/api/core";
+
+export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+export type EngineInfo = { url: string; embedded: boolean; error: string | null; version: string };
+
+let base = "http://127.0.0.1:11435";
+let engine: EngineInfo | null = null;
+
+export async function initEngine(): Promise<EngineInfo> {
+  if (inTauri) {
+    engine = await invoke<EngineInfo>("engine_info");
+  } else {
+    engine = { url: base, embedded: false, error: null, version: "dev" };
+  }
+  base = engine.url;
+  return engine;
+}
+
+export const engineInfo = () => engine;
+
+export type Details = {
+  family: string;
+  parameter_size: string;
+  quantization_level: string;
+  format: string;
+};
+
+export type Model = {
+  name: string;
+  size: number;
+  digest: string;
+  modified_at: string;
+  details: Details;
+  cranium?: {
+    /** huggingface | local | ollama | lmstudio | server:<id> */
+    source: string;
+    server_name?: string;
+    remote_id?: string;
+    embedding?: boolean;
+    speech?: boolean;
+    vision?: boolean;
+    tools?: boolean;
+    context_length?: number | null;
+  };
+};
+
+export type ServerCfg = {
+  id: string;
+  name: string;
+  url: string;
+  api_key?: string | null;
+  start_command?: string[];
+  enabled: boolean;
+  kind: string;
+  detected?: boolean;
+};
+
+export type ServerStatus = ServerCfg & { online: boolean; models: number; error: string | null; can_start: boolean };
+export type ImportSource = { id: string; name: string; path: string | null; enabled: boolean; found: number; skipped: number };
+
+export type ShowInfo = {
+  capabilities: string[];
+  template: string;
+  system: string;
+  parameters: string;
+  license: string;
+  model_info: Record<string, unknown>;
+  details: Details;
+  cranium: {
+    name: string;
+    source: string;
+    files: string[];
+    mmproj: string | null;
+    size: number;
+    context_length: number | null;
+    params: ModelParams;
+    plan?: Plan | null;
+    memory_budget?: number;
+  };
+};
+
+export type Running = {
+  name: string;
+  state?: "loading" | "ready";
+  engine?: string;
+  weights_bytes?: number;
+  kv_bytes?: number;
+  cache_type?: string | null;
+  ctx_auto?: boolean;
+  ctx_reason?: string | null;
+  size: number;
+  context_length: number;
+  parallel: number;
+  embedding: boolean;
+  pid: number | null;
+  port: number;
+  active_requests: number;
+  uptime_secs: number;
+  expires_in_secs: number | null;
+};
+
+export type PublicCfg = {
+  enabled: boolean;
+  mode: "tailscale" | "cloudflare" | "dyndns" | "listener";
+  port: number;
+  bind: string;
+  tailscale_https_port: number;
+  cloudflare_tunnel_token: string | null;
+  cloudflare_hostname: string | null;
+  dyndns_provider: string;
+  dyndns_hostname: string;
+  dyndns_token: string | null;
+  upnp: boolean;
+  acme_email: string | null;
+  rate_limit_per_min: number;
+  max_concurrent_per_key: number;
+  keys: { id: string; name: string; prefix: string; created_at: string }[];
+};
+export type PublicInfo = {
+  status: { state: string; mode: string; url: string | null; detail: string | null; action_url: string | null; public_ip: string | null; notes: string[] };
+  port: number;
+  keys: { id: string; name: string; prefix: string; created_at: string }[];
+  tailscale: boolean;
+  cloudflared: boolean;
+};
+
+export type LoadSettings = {
+  cache_type_k?: string;
+  cache_type_v?: string;
+  flash_attn?: string;
+  gpu_layers?: number;
+  n_cpu_moe?: number;
+  load_mode?: string;
+  swa_full?: boolean;
+  batch_size?: number;
+  ubatch_size?: number;
+  threads?: number;
+  threads_batch?: number;
+  parallel?: number;
+  keep_alive_secs?: number;
+  rope_scaling?: string;
+  rope_freq_base?: number;
+  rope_freq_scale?: number;
+  yarn_orig_ctx?: number;
+  mlx_kv_bits?: number;
+  mlx_prefill_step?: number;
+  mlx_max_tokens?: number;
+};
+export type ModelParams = {
+  num_ctx?: number;
+  system?: string;
+  options: Record<string, unknown>;
+  extra_args?: string[];
+  load: LoadSettings;
+};
+export type Plan = { ctx: number; cache_type: string; cache_auto: boolean; kv_bytes: number; weights_bytes: number; auto: boolean; model_max: number; reason: string };
+export type PlanPreview = { plan: Plan | null; memory_budget: number; problem: string | null };
+
+export type Counters = {
+  requests: number;
+  ok: number;
+  errors: number;
+  cancelled: number;
+  prompt_tokens: number;
+  gen_tokens: number;
+  gen_ms: number;
+};
+export type StatsSnapshot = {
+  uptime_secs: number;
+  inflight: {
+    id: number;
+    model: string;
+    client?: string;
+    endpoint: string;
+    phase: "loading" | "queued" | "processing" | "generating";
+    progress_pct?: number;
+    prompt_tokens?: number;
+    elapsed_ms: number;
+    gen_tokens: number;
+    tok_per_sec: number | null;
+  }[];
+  totals: Counters & { tok_per_sec: number | null; avg_ttft_ms: number | null; p50_latency_ms: number | null; p95_latency_ms: number | null; requests_per_min: number };
+  models: (Counters & { name: string; tok_per_sec: number | null; avg_ttft_ms: number | null; inflight: number })[];
+  endpoints: (Counters & { name: string; tok_per_sec: number | null; avg_ttft_ms: number | null; inflight: number })[];
+  timeline: { t: number; requests: number; errors: number; prompt_tokens: number; gen_tokens: number; gen_ms: number }[];
+  bucket_secs: number;
+  recent: { id: number; model: string; client?: string; endpoint: string; status: "ok" | "error" | "cancelled"; started_at: string; duration_ms: number; ttft_ms: number | null; prompt_tokens: number; gen_tokens: number; tok_per_sec: number | null; error?: string }[];
+};
+
+export type SearchHit = { id: string; downloads: number; likes: number };
+export type Variant = { name: string; tag: string; size: number; files: string[]; installed: boolean; default: boolean };
+
+export type Config = {
+  host: string;
+  llama_server: string | null;
+  keep_alive_secs: number;
+  max_loaded_models: number;
+  default_ctx: number;
+  max_auto_ctx: number;
+  gpu_layers: number;
+  parallel: number;
+  flash_attn: string;
+  extra_args: string[];
+  hf_token: string | null;
+  llama_server_resolved?: string | null;
+  home?: string;
+  models_dir?: string;
+  system_memory?: number;
+  install_hint?: string;
+  mlx?: { supported: boolean; server: string | null; version: string | null };
+  import_ollama: boolean;
+  import_lmstudio: boolean;
+  import_omlx: boolean;
+  autodetect_servers: boolean;
+  servers: ServerCfg[];
+  public: PublicCfg;
+};
+
+async function req<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  const r = await fetch(base + path, {
+    method,
+    headers: body ? { "content-type": "application/json" } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+    signal,
+  });
+  if (!r.ok) {
+    let msg = `${r.status} ${r.statusText}`;
+    try {
+      const j = await r.json();
+      if (j.error) msg = j.error;
+    } catch {}
+    throw new Error(msg);
+  }
+  const text = await r.text();
+  return (text ? JSON.parse(text) : {}) as T;
+}
+
+/** Iterate NDJSON objects from a streaming response. */
+async function* ndjson(r: Response): AsyncGenerator<any> {
+  const reader = r.body!.getReader();
+  const dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i).trim();
+      buf = buf.slice(i + 1);
+      if (!line) continue;
+      const v = JSON.parse(line);
+      if (v.error) throw new Error(v.error);
+      yield v;
+    }
+  }
+  if (buf.trim()) {
+    const v = JSON.parse(buf);
+    if (v.error) throw new Error(v.error);
+    yield v;
+  }
+}
+
+async function stream(path: string, body: unknown, signal?: AbortSignal) {
+  const r = await fetch(base + path, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+    signal,
+  });
+  if (!r.ok) {
+    let msg = `${r.status} ${r.statusText}`;
+    try {
+      const j = await r.json();
+      if (j.error) msg = j.error;
+    } catch {}
+    throw new Error(msg);
+  }
+  return ndjson(r);
+}
+
+export const api = {
+  version: () => req<{ version: string }>("GET", "/api/version"),
+  tags: () => req<{ models: Model[] }>("GET", "/api/tags").then((r) => r.models),
+  ps: () => req<{ models: Running[] }>("GET", "/api/ps").then((r) => r.models),
+  show: (model: string) => req<ShowInfo>("POST", "/api/show", { model }),
+  remove: (model: string) => req("DELETE", "/api/delete", { model }),
+  copy: (source: string, destination: string) => req("POST", "/api/copy", { source, destination }),
+  create: (body: Record<string, unknown>) => req("POST", "/api/create", body),
+  unload: (model: string) => req<{ unloaded: boolean }>("POST", "/api/unload", { model }),
+  load: (model: string) => req("POST", "/api/chat", { model, messages: [] }),
+  logs: (model: string, lines = 200) =>
+    req<{ lines: string[] }>("GET", `/api/logs?model=${encodeURIComponent(model)}&lines=${lines}`).then((r) => r.lines),
+  search: (q: string, limit = 30) =>
+    req<{ results: SearchHit[] }>("GET", `/api/search?q=${encodeURIComponent(q)}&limit=${limit}`).then((r) => r.results),
+  variants: (repo: string) =>
+    req<{ repo: string; variants: Variant[]; vision: boolean }>("GET", `/api/variants?repo=${encodeURIComponent(repo)}`),
+  config: () => req<Config>("GET", "/api/config"),
+  saveConfig: (c: Config) => req<{ restart_required: boolean }>("PUT", "/api/config", c),
+  sources: () => req<{ imports: ImportSource[]; servers: ServerStatus[] }>("GET", "/api/sources"),
+  syncSources: () => req("POST", "/api/sources/sync"),
+  startServer: (id: string) => req("POST", "/api/servers/start", { id }),
+  installMlx: () => stream("/api/runtime/mlx", {}),
+  stats: () => req<StatsSnapshot>("GET", "/api/stats?recent=40"),
+  resetStats: () => req("POST", "/api/stats/reset"),
+  saveModelSettings: (model: string, p: ModelParams) =>
+    req<{ params: ModelParams; plan: Plan | null; loaded: boolean }>("POST", "/api/models/settings", { model, ...p }),
+  previewPlan: (model: string, num_ctx: number | null, load: LoadSettings) =>
+    req<PlanPreview>("POST", "/api/models/plan", { model, num_ctx, load }),
+  publicInfo: () => req<PublicInfo>("GET", "/api/public"),
+  createKey: (name: string) => req<{ id: string; name: string; prefix: string; key: string }>("POST", "/api/public/keys", { name }),
+  deleteKey: (id: string) => req("DELETE", `/api/public/keys/${id}`),
+  pull: (model: string, signal?: AbortSignal) => stream("/api/pull", { model }, signal),
+  chat: (body: unknown, signal?: AbortSignal) => stream("/api/chat", body, signal),
+};
+
+export async function reveal(path: string) {
+  if (inTauri) await invoke("reveal", { path });
+}
+
+// ---------- formatting ----------
+
+export function fmtBytes(b: number): string {
+  if (!b) return "0 B";
+  const u = ["B", "KB", "MB", "GB", "TB"];
+  let i = 0;
+  while (b >= 1000 && i < u.length - 1) {
+    b /= 1000;
+    i++;
+  }
+  return `${b.toFixed(i === 0 ? 0 : b < 10 ? 2 : 1)} ${u[i]}`;
+}
+
+export function fmtCount(n: number): string {
+  if (n >= 1e6) return `${(n / 1e6).toFixed(1)}M`;
+  if (n >= 1e3) return `${(n / 1e3).toFixed(1)}k`;
+  return String(n);
+}
+
+export function fmtDuration(s: number): string {
+  if (s < 60) return `${Math.round(s)}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m ${Math.round(s % 60)}s`;
+  return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+}
+
+export function shortName(name: string): string {
+  // Ollama-style names keep their tag ("qwen3-coder:30b"); HF tags are quant labels.
+  if (name.startsWith("ollama/")) return name.slice("ollama/".length).split("/").pop()!;
+  const repo = name.startsWith("@") ? name : name.split(":")[0];
+  const base = repo.split("/").pop() ?? repo;
+  return base.replace(/-GGUF$/i, "");
+}
+
+/** Human label + grouping key for where a model comes from. */
+export function sourceOf(m: Pick<Model, "name" | "cranium">): { key: string; label: string; remote: boolean } {
+  const src = m.cranium?.source ?? "local";
+  if (src.startsWith("server:")) return { key: src, label: m.cranium?.server_name ?? src.slice(7), remote: true };
+  if (src === "ollama") return { key: src, label: "Ollama", remote: false };
+  if (src === "lmstudio") return { key: src, label: "LM Studio", remote: false };
+  if (src === "omlx") return { key: src, label: "oMLX", remote: false };
+  if (src === "huggingface") return { key: src, label: "Hugging Face", remote: false };
+  return { key: "local", label: "Local", remote: false };
+}
+
+export function tagOf(name: string): string | null {
+  if (name.startsWith("@") || name.startsWith("ollama/")) return null;
+  const i = name.lastIndexOf(":");
+  return i >= 0 ? name.slice(i + 1) : null;
+}
