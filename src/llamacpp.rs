@@ -14,6 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -782,5 +783,54 @@ mod tests {
             version_build("1.1.0-dev (build 12774, commit 171527522)"),
             Some(12774)
         );
+    }
+}
+
+/// Speculative decoding types a llama-server binary supports (from its
+/// `--help`), cached per binary.
+pub fn spec_types(bin: &Path) -> Vec<String> {
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<(PathBuf, Option<std::time::SystemTime>), Vec<String>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let key = (
+        bin.to_path_buf(),
+        std::fs::metadata(bin).and_then(|m| m.modified()).ok(),
+    );
+    if let Some(v) = CACHE.lock().unwrap().get(&key) {
+        return v.clone();
+    }
+    let types = crate::process::command(bin)
+        .arg("--help")
+        .output()
+        .map(|o| parse_spec_types(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or_default();
+    CACHE.lock().unwrap().insert(key, types.clone());
+    types
+}
+
+fn parse_spec_types(help: &str) -> Vec<String> {
+    help.lines()
+        .find_map(|l| l.trim_start().strip_prefix("--spec-type "))
+        .map(|rest| {
+            rest.split_whitespace()
+                .next()
+                .unwrap_or("")
+                .split(',')
+                .map(str::to_string)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod spec_tests {
+    #[test]
+    fn spec_types_from_help() {
+        let help = "--spec-draft-model, -md FNAME\n--spec-type none,draft-simple,draft-mtp,ngram-mod,ngram-cache\n        comma-separated list\n";
+        let t = super::parse_spec_types(help);
+        assert!(t.contains(&"draft-mtp".to_string()));
+        assert!(t.contains(&"ngram-mod".to_string()));
+        assert!(super::parse_spec_types("--port N").is_empty());
     }
 }

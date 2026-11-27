@@ -50,6 +50,8 @@ pub struct Instance {
     pub port: u16,
     pub ctx: u32,
     pub parallel: u32,
+    /// Speculative decoding in use (`MTP`, `n-gram`), if any.
+    pub speculative: Option<String>,
     pub pid: Option<u32>,
     child: Mutex<Option<Child>>,
     loaded_at: Instant,
@@ -123,6 +125,8 @@ pub struct RunningModel {
     pub name: String,
     /// `loading` or `ready`.
     pub state: &'static str,
+    /// Speculative decoding in use (`MTP`, `n-gram`), if any.
+    pub speculative: Option<String>,
     pub engine: &'static str,
     pub model: String,
     /// Estimated total memory: weights + KV cache + overhead.
@@ -334,7 +338,27 @@ impl Runner {
             .lock()
             .unwrap()
             .insert(key.name.clone(), (Instant::now(), need));
-        let spawned = self.spawn(key.clone(), manifest, &opts, plan).await;
+        let mut spawned = self
+            .spawn(key.clone(), manifest.clone(), &opts, plan.clone(), false)
+            .await;
+        // A build or model that can't do speculative decoding shouldn't stop
+        // the model from loading: try again without it.
+        if let Err(e) = &spawned
+            && !manifest.is_mlx()
+            && !embedding
+            && self
+                .cfg
+                .llama_server_bin()
+                .ok()
+                .and_then(|b| self.speculation(&manifest, &b))
+                .is_some()
+        {
+            tracing::warn!(
+                "{} failed to load with speculative decoding, retrying without: {e:#}",
+                manifest.name
+            );
+            spawned = self.spawn(key.clone(), manifest, &opts, plan, true).await;
+        }
         self.loading.lock().unwrap().remove(&key.name);
         let inst = Arc::new(spawned?);
         inst.active.fetch_add(1, Ordering::SeqCst);
@@ -440,6 +464,55 @@ impl Runner {
         })
     }
 
+    /// Speculative decoding flags for a llama.cpp model: the model's own MTP
+    /// heads when it has them (faster generation, most on code and other
+    /// predictable text); n-gram drafting only when chosen explicitly.
+    /// Returns a label for the UI and the flags. `None` when off or when this
+    /// llama.cpp build can't do it.
+    pub fn speculation(
+        &self,
+        m: &Manifest,
+        bin: &std::path::Path,
+    ) -> Option<(String, Vec<String>)> {
+        let ls = &m.params.load;
+        let mode = ls
+            .speculative
+            .clone()
+            .unwrap_or_else(|| self.cfg.speculative.clone());
+        if mode == "off" || m.is_mlx() {
+            return None;
+        }
+        let mtp_heads = m
+            .gguf()
+            .ok()
+            .and_then(|i| {
+                let a = i.architecture()?.to_string();
+                i.get_u64(&format!("{a}.nextn_predict_layers"))
+            })
+            .unwrap_or(0);
+        let kind = match mode.as_str() {
+            "mtp" => (mtp_heads > 0).then_some("draft-mtp")?,
+            "ngram" => "ngram-mod",
+            // Auto: MTP only. N-gram drafting measured slower on ordinary
+            // chat (it only pays off on very repetitive output), so it's opt-in.
+            _ => (mtp_heads > 0).then_some("draft-mtp")?,
+        };
+        if !crate::llamacpp::spec_types(bin).iter().any(|t| t == kind) {
+            return None;
+        }
+        let mut args = vec!["--spec-type".to_string(), kind.to_string()];
+        if let Some(n) = ls.spec_draft_max {
+            let flag = if kind == "draft-mtp" {
+                "--spec-draft-n-max"
+            } else {
+                "--spec-ngram-mod-n-max"
+            };
+            args.extend([flag.to_string(), n.to_string()]);
+        }
+        let label = if kind == "draft-mtp" { "MTP" } else { "n-gram" };
+        Some((label.to_string(), args))
+    }
+
     /// Decide context window and KV cache type for a llama.cpp model.
     pub fn plan_for(
         &self,
@@ -537,8 +610,10 @@ impl Runner {
         manifest: Manifest,
         opts: &LoadOpts,
         plan: Option<crate::plan::Plan>,
+        no_speculation: bool,
     ) -> Result<Instance> {
         let port = free_port()?;
+        let mut speculative: Option<String> = None;
         let mlx = manifest.is_mlx();
         let (bin, args, ctx, parallel, model_id, engine) = if mlx {
             if key.embedding {
@@ -674,6 +749,20 @@ impl Runner {
                 args.push("--mmproj".into());
                 args.push(mm.display().to_string());
             }
+            let user_sets_spec = self
+                .cfg
+                .extra_args
+                .iter()
+                .chain(&manifest.params.extra_args)
+                .any(|a| a == "--spec-type" || a == "-md" || a.starts_with("--spec-draft-model"));
+            if !key.embedding
+                && !no_speculation
+                && !user_sets_spec
+                && let Some((label, spec)) = self.speculation(&manifest, &bin)
+            {
+                args.extend(spec);
+                speculative = Some(label);
+            }
             args.extend(self.cfg.extra_args.iter().cloned());
             args.extend(manifest.params.extra_args.iter().cloned());
             (bin, args, ctx, parallel, manifest.name.clone(), "llama.cpp")
@@ -762,6 +851,7 @@ impl Runner {
             port,
             ctx,
             parallel,
+            speculative,
             pid,
             child: Mutex::new(Some(child)),
             loaded_at: Instant::now(),
@@ -925,6 +1015,7 @@ impl Runner {
             .map(|i| RunningModel {
                 name: i.manifest.name.clone(),
                 state: "ready",
+                speculative: i.speculative.clone(),
                 engine: i.engine,
                 model: i.manifest.name.clone(),
                 size: i.mem_bytes,
@@ -957,6 +1048,7 @@ impl Runner {
             v.push(RunningModel {
                 name: name.clone(),
                 state: "loading",
+                speculative: None,
                 engine: "",
                 model: name.clone(),
                 size: *bytes,

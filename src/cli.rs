@@ -1052,6 +1052,8 @@ pub fn set(model: &str, pairs: &[String]) -> Result<()> {
         n_cpu_moe: Some(0),
         load_mode: Some(String::new()),
         swa_full: Some(false),
+        speculative: Some(String::new()),
+        spec_draft_max: Some(0),
         batch_size: Some(0),
         ubatch_size: Some(0),
         threads: Some(0),

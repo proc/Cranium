@@ -135,6 +135,17 @@ export default function ModelSettings({ model, info, mlx, loaded }: { model: Mod
             <Field label="Flash attention">
               <Select value={p.load.flash_attn} auto={`Global (${g?.flash_attn ?? "auto"})`} options={["auto", "on", "off"]} onChange={(v) => setLoad({ flash_attn: v })} />
             </Field>
+            <Field label="Speculative decoding" hint="MTP uses the model's own draft heads; n-gram reuses text from the context">
+              <Select
+                value={p.load.speculative}
+                auto={`Global (${g?.speculative ?? "auto"})`}
+                options={["auto", "mtp", "ngram", "off"]}
+                onChange={(v) => setLoad({ speculative: v })}
+              />
+            </Field>
+            <Field label="Draft tokens" hint="tokens guessed per step; higher helps when guesses are usually right">
+              <NumInput value={p.load.spec_draft_max} placeholder="llama.cpp default" onChange={(v) => setLoad({ spec_draft_max: v })} />
+            </Field>
             <Field label="GPU layers" hint="999 = all; lower to keep part of the model on the CPU">
               <NumInput value={p.load.gpu_layers} placeholder={g ? (g.gpu_layers === 999 ? "automatic" : String(g.gpu_layers)) : ""} onChange={(v) => setLoad({ gpu_layers: v })} />
             </Field>

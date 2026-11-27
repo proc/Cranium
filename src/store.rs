@@ -61,6 +61,12 @@ pub struct LoadSettings {
     /// Full-size cache for sliding-window layers (uses more memory).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub swa_full: Option<bool>,
+    /// Speculative decoding: `auto`, `mtp`, `ngram` or `off`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speculative: Option<String>,
+    /// Tokens drafted per step (--spec-draft-n-max).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spec_draft_max: Option<u32>,
     // --- performance ---
     /// Logical batch size (-b).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,6 +153,14 @@ impl LoadSettings {
             && ub > b
         {
             bail!("micro-batch size can't exceed the batch size");
+        }
+        if let Some(s) = &self.speculative
+            && !["auto", "mtp", "ngram", "off"].contains(&s.as_str())
+        {
+            bail!("speculative decoding must be auto, mtp, ngram or off");
+        }
+        if self.spec_draft_max.is_some_and(|n| !(1..=16).contains(&n)) {
+            bail!("draft tokens must be between 1 and 16");
         }
         if self.mlx_kv_bits.is_some_and(|b| ![4, 8].contains(&b)) {
             bail!("MLX KV cache bits must be 4 or 8");

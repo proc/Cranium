@@ -118,6 +118,15 @@ export default function Settings({ engine }: { engine: EngineInfo }) {
             </select>
           </label>
           <label className="field">
+            <span>Speculative decoding</span>
+            <select value={cfg.speculative ?? "auto"} onChange={(e) => up({ speculative: e.target.value })}>
+              <option value="auto">Auto — use the model's MTP heads when it has them</option>
+              <option value="mtp">MTP</option>
+              <option value="ngram">N-gram (helps only very repetitive output)</option>
+              <option value="off">Off</option>
+            </select>
+          </label>
+          <label className="field">
             <span>Max loaded models</span>
             <input type="number" min={1} value={cfg.max_loaded_models} onChange={(e) => up({ max_loaded_models: Number(e.target.value) })} />
           </label>

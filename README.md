@@ -47,7 +47,15 @@ cranium set qwen3-coder:30b kv= ubatch_size=        # clear back to automatic
 
 While a request runs, Cranium shows what the model is doing. In order: **loading model**, **queued** (all slots busy), **processing prompt N%** (from llama.cpp's prompt-progress reports, with processed and total tokens), and **generating** (tokens and live tok/s). You can see it in the chat, on each model in **Running**, and in **Stats**. Ollama-API clients can opt in with `"cranium_progress": true` to receive `cranium_progress` events. OpenAI-API clients get llama.cpp's `prompt_progress` only if they ask for it with `"return_progress": true`; otherwise it's removed from their stream.
 
-If a model runs out of GPU memory mid-request, Cranium detects the broken GPU backend from llama.cpp's log, restarts the model, and halves that model's automatic context next time. Models are fully offloaded to the GPU, so all memory planning uses **GPU memory**, not system RAM. Cranium asks llama.cpp (`llama-server --list-devices`) for each device's total and free memory: Metal's usable working set on Apple Silicon, or real VRAM on CUDA, Vulkan and ROCm, summed across GPUs.
+If a model runs out of GPU memory mid-request, Cranium detects the broken GPU backend from llama.cpp's log, restarts the model, and halves that model's automatic context next time. **Speculative decoding** is automatic. Many recent GGUFs (Qwen3.5/3.6/3.8 "MTP" builds, Gemma 4 and others) carry multi-token-prediction heads (`nextn_predict_layers`). Cranium detects them and runs llama.cpp with `--spec-type draft-mtp`, so the model drafts several tokens per step and verifies them in one pass. Output is identical, only faster.
+- **Measured on an M1 Max with Qwen3.5-9B:** coding prompts generate about 35–70% faster. Prose gains less, because fewer drafts are accepted.
+- **NVIDIA GPUs:** the gain is usually larger.
+- **N-gram drafting** (`ngram`) is available as an opt-in. In testing it slowed down ordinary chat.
+- **Settings:** set it globally in Settings → Performance, per model in its settings (with draft tokens), or with `cranium set MODEL speculative=off`.
+- **Fallback:** if a build or model rejects it, Cranium loads the model without it.
+- **Where to see it:** the Running tab shows when it's in use.
+
+Models are fully offloaded to the GPU, so all memory planning uses **GPU memory**, not system RAM. Cranium asks llama.cpp (`llama-server --list-devices`) for each device's total and free memory: Metal's usable working set on Apple Silicon, or real VRAM on CUDA, Vulkan and ROCm, summed across GPUs.
 - **Unified memory (Apple Silicon):** a model is also limited by the RAM the OS can hand out (free plus reclaimable).
 - **Discrete GPUs:** Cranium uses the VRAM that's actually free, so other apps' usage counts. Free memory is re-measured whenever Cranium's own models change.
 - **No GPU reported:** Cranium falls back to system RAM.

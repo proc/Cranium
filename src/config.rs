@@ -41,6 +41,10 @@ pub struct Config {
     pub parallel: u32,
     /// Flash attention: "on", "off" or "auto".
     pub flash_attn: String,
+    /// Speculative decoding for llama.cpp models: "auto" (the model's MTP
+    /// heads when it has them), "mtp", "ngram" or "off".
+    #[serde(default = "default_speculative")]
+    pub speculative: String,
     /// Extra flags passed verbatim to every llama-server instance.
     pub extra_args: Vec<String>,
     /// Hugging Face token for gated repos (also read from HF_TOKEN).
@@ -77,6 +81,7 @@ impl Default for Config {
             gpu_layers: 999,
             parallel: 2,
             flash_attn: "auto".into(),
+            speculative: default_speculative(),
             extra_args: vec![],
             hf_token: None,
             import_ollama: true,
@@ -282,4 +287,8 @@ mod tests {
         assert_eq!(parse_keep_alive(&json!("0")), Some(Some(Duration::ZERO)));
         assert_eq!(parse_keep_alive(&json!("bogus")), None);
     }
+}
+
+fn default_speculative() -> String {
+    "auto".into()
 }

@@ -91,6 +91,7 @@ export type Running = {
   cache_type?: string | null;
   ctx_auto?: boolean;
   ctx_reason?: string | null;
+  speculative?: string | null;
   size: number;
   context_length: number;
   parallel: number;
@@ -135,6 +136,8 @@ export type LoadSettings = {
   n_cpu_moe?: number;
   load_mode?: string;
   swa_full?: boolean;
+  speculative?: string;
+  spec_draft_max?: number;
   batch_size?: number;
   ubatch_size?: number;
   threads?: number;
@@ -296,6 +299,7 @@ export type Config = {
   gpu_layers: number;
   parallel: number;
   flash_attn: string;
+  speculative?: string;
   extra_args: string[];
   hf_token: string | null;
   llama_server_resolved?: string | null;

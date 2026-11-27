@@ -112,7 +112,7 @@ export default function Running() {
                   v={
                     m.engine === "mlx"
                       ? `${m.context_length.toLocaleString()} max`
-                      : `${m.context_length.toLocaleString()}${m.ctx_auto ? " · auto" : ""}${m.cache_type && m.cache_type !== "f16" ? ` · ${m.cache_type} KV` : ""}`
+                      : `${m.context_length.toLocaleString()}${m.ctx_auto ? " · auto" : ""}${m.cache_type && m.cache_type !== "f16" ? ` · ${m.cache_type} KV` : ""}${m.speculative ? ` · ${m.speculative} speculative` : ""}`
                   }
                 />
                 <Stat k="Slots" v={`${m.parallel} parallel`} />
