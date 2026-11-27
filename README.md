@@ -100,11 +100,28 @@ npm run tauri build -- --bundles nsis   # → target\release\bundle\nsis\Cranium
 
 Use `--bundles msi` for an MSI installer instead. The unsigned installer triggers a SmartScreen warning ("More info → Run anyway") until it's code-signed.
 
+## Cranium's own llama.cpp
+
+Cranium installs and updates its own copy of llama.cpp from the official prebuilt releases on GitHub, kept in `~/.cranium/llama.cpp/`. It picks the right build for your machine (Metal on Apple Silicon; CUDA when an NVIDIA GPU is present; Vulkan or CPU otherwise) and you can override that. Every download is verified against GitHub's SHA-256 digest and test-run before it's switched on. The previous version is kept for rollback, and idle models restart on the new version automatically.
+
+- **Channels:** `stable` follows llama.cpp's versioned releases (e.g. `v1.1.0` → build `b12774`); `latest` follows the newest build, published several times a day.
+- **Settings → Engine** shows the active version, available updates (checked every 6 hours, optionally installed automatically), and the installed versions with Use and Remove.
+- **Which binary is used:** a custom path set in Settings wins; otherwise *Automatic* uses Cranium's copy if installed and the system's `llama-server` otherwise. You can also force either.
+
+```sh
+cranium update --check      # what's installed / available
+cranium update              # install or update (default channel from settings)
+cranium update --channel latest
+cranium update --build b12816
+cranium runtime             # list installed versions
+cranium runtime use b12774-metal   # switch / roll back
+```
+
 ## CLI install
 
 ```sh
-brew install llama.cpp      # or build llama-server yourself
 cargo install --path .
+cranium update              # installs Cranium's own llama.cpp (or use brew install llama.cpp)
 ```
 
 ## Usage

@@ -159,6 +159,18 @@ export type ModelParams = {
 export type Plan = { ctx: number; cache_type: string; cache_auto: boolean; kv_bytes: number; weights_bytes: number; auto: boolean; model_max: number; reason: string };
 export type PlanPreview = { plan: Plan | null; memory_budget: number; problem: string | null };
 
+export type LlamaInstalled = { id: string; build: string; backend: string; asset: string; version: string; installed_at: string };
+export type LlamaStatus = {
+  active: { source: "managed" | "system" | "custom" | "none"; path: string | null; version: string | null };
+  current: LlamaInstalled | null;
+  installed: LlamaInstalled[];
+  system: { path: string; version: string | null } | null;
+  settings: { source: string; channel: string; backend: string; auto_update: boolean };
+  backends: string[];
+  auto_backend: string;
+  update: { available?: boolean; build?: string; release?: string | null; channel?: string; size?: number; checked_at?: string; error?: string } | null;
+};
+
 export type Counters = {
   requests: number;
   ok: number;
@@ -304,6 +316,11 @@ export const api = {
   syncSources: () => req("POST", "/api/sources/sync"),
   startServer: (id: string) => req("POST", "/api/servers/start", { id }),
   installMlx: () => stream("/api/runtime/mlx", {}),
+  llamaStatus: () => req<LlamaStatus>("GET", "/api/runtime/llama"),
+  llamaCheck: () => req("POST", "/api/runtime/llama/check"),
+  llamaInstall: (build?: string) => stream("/api/runtime/llama/install", build ? { build } : {}),
+  llamaActivate: (id: string) => req("POST", "/api/runtime/llama/activate", { id }),
+  llamaRemove: (id: string) => req("DELETE", `/api/runtime/llama/${id}`),
   stats: () => req<StatsSnapshot>("GET", "/api/stats?recent=40"),
   resetStats: () => req("POST", "/api/stats/reset"),
   saveModelSettings: (model: string, p: ModelParams) =>

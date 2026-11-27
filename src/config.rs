@@ -16,6 +16,15 @@ pub struct Config {
     pub llama_server: Option<PathBuf>,
     /// Path to `mlx_lm.server` (for MLX models on Apple Silicon). Auto-detected when unset.
     pub mlx_server: Option<PathBuf>,
+    /// Which llama.cpp to use: `auto` (Cranium's own if installed, else the
+    /// system's), `managed` or `system`. An explicit `llama_server` path wins.
+    pub llama_source: String,
+    /// Update channel for Cranium's llama.cpp: `stable` or `latest`.
+    pub llama_channel: String,
+    /// Build flavour: `auto`, `metal`, `cuda-12`, `cuda-13`, `vulkan`, `cpu`, `rocm`, `sycl`.
+    pub llama_backend: String,
+    /// Install updates automatically when a new build appears on the channel.
+    pub llama_auto_update: bool,
     /// How long an idle model stays loaded, in seconds. 0 = unload right away, -1 = forever.
     pub keep_alive_secs: i64,
     /// Max number of models resident at once. Oldest idle one is evicted first.
@@ -54,6 +63,10 @@ impl Default for Config {
             host: DEFAULT_HOST.into(),
             llama_server: None,
             mlx_server: None,
+            llama_source: "auto".into(),
+            llama_channel: "stable".into(),
+            llama_backend: "auto".into(),
+            llama_auto_update: false,
             keep_alive_secs: 300,
             max_loaded_models: 3,
             default_ctx: 0,
@@ -108,6 +121,16 @@ impl Config {
     pub fn llama_server_bin(&self) -> Result<PathBuf> {
         if let Some(p) = &self.llama_server {
             return Ok(p.clone());
+        }
+        if self.llama_source != "system"
+            && let Some(i) = crate::llamacpp::current()
+        {
+            return Ok(i.server_path());
+        }
+        if self.llama_source == "managed" {
+            anyhow::bail!(
+                "Cranium's llama.cpp isn't installed yet: Settings → Engine → Install, or run `cranium update`"
+            );
         }
         which("llama-server").with_context(|| {
             format!(

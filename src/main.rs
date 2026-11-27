@@ -116,6 +116,23 @@ enum Cmd {
         /// key=value pairs (empty value clears a setting)
         pairs: Vec<String>,
     },
+    /// Install or update Cranium's own llama.cpp
+    Update {
+        /// Only report whether an update is available
+        #[arg(long)]
+        check: bool,
+        /// `stable` (default from settings) or `latest`
+        #[arg(long)]
+        channel: Option<String>,
+        /// A specific build, e.g. b12816
+        #[arg(long)]
+        build: Option<String>,
+    },
+    /// List installed llama.cpp versions, switch (`use ID`) or `remove ID`
+    Runtime {
+        action: Option<String>,
+        id: Option<String>,
+    },
     /// Install an optional runtime: `cranium setup mlx` (MLX models on Apple Silicon)
     Setup { runtime: String },
     /// Show llama-server logs for a model
@@ -209,6 +226,12 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         } => cli::create(&name, file, from, mmproj, system, ctx, params, args),
         Cmd::Stop { model } => cli::stop(&cfg, &model).await,
         Cmd::Setup { runtime } => cli::setup(&runtime),
+        Cmd::Update {
+            check,
+            channel,
+            build,
+        } => cli::update(&cfg, check, channel, build).await,
+        Cmd::Runtime { action, id } => cli::runtime(&cfg, action.as_deref(), id.as_deref()).await,
         Cmd::Set { model, pairs } => cli::set(&model, &pairs),
         Cmd::Logs { model, lines } => cli::logs(&cfg, &model, lines).await,
     }

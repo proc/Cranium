@@ -1107,3 +1107,137 @@ pub fn set(model: &str, pairs: &[String]) -> Result<()> {
     println!("saved; the model reloads with these settings on its next use");
     Ok(())
 }
+
+// ---------- Cranium's llama.cpp ----------
+
+pub async fn update(
+    cfg: &Config,
+    check: bool,
+    channel: Option<String>,
+    build: Option<String>,
+) -> Result<()> {
+    use cranium::llamacpp as lc;
+    let backend = lc::backend_for(cfg);
+    let target = build
+        .or(channel)
+        .unwrap_or_else(|| cfg.llama_channel.clone());
+    let av = lc::resolve(&target, &backend).await?;
+    let current = lc::current();
+    let have = current
+        .as_ref()
+        .filter(|c| c.backend == backend)
+        .map(|c| c.number())
+        .unwrap_or(0);
+    let label = av
+        .release
+        .as_ref()
+        .map(|r| format!("{} ({r})", av.build))
+        .unwrap_or_else(|| av.build.clone());
+    if check {
+        match &current {
+            Some(c) => println!("installed: {} ({}), {}", c.build, c.backend, c.version),
+            None => println!(
+                "installed: none (using {})",
+                cfg.llama_server_bin()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or("nothing".into())
+            ),
+        }
+        if lc::build_number(&av.build) > have {
+            println!("available: {label} — run `cranium update` to install");
+        } else {
+            println!("up to date ({label} is the newest on {})", av.channel);
+        }
+        return Ok(());
+    }
+    if lc::build_number(&av.build) <= have && current.as_ref().is_some_and(|c| c.build == av.build)
+    {
+        println!("already on {label}");
+        return Ok(());
+    }
+    println!("installing llama.cpp {label} for {backend}…");
+    let bar = ProgressBar::new(av.asset.size);
+    bar.set_style(
+        ProgressStyle::with_template(
+            "{msg} {bar:30.cyan/blue} {bytes:>9}/{total_bytes:<9} {bytes_per_sec:>11}",
+        )
+        .unwrap(),
+    );
+    let inst = lc::install(&av, |p| {
+        if let (Some(t), Some(c)) = (p.total, p.completed) {
+            bar.set_length(t);
+            bar.set_position(c);
+            bar.set_message("downloading");
+        } else {
+            bar.suspend(|| println!("  {}", p.status));
+        }
+    })
+    .await?;
+    bar.finish_and_clear();
+    println!("installed {} — {}", inst.id, inst.version);
+    notify_daemon(cfg, &inst.id).await;
+    Ok(())
+}
+
+/// Let a running daemon restart idle models on the new version.
+async fn notify_daemon(cfg: &Config, id: &str) {
+    let c = Client::new(cfg);
+    if c.alive().await {
+        let _ = c
+            .post("/api/runtime/llama/activate", &json!({ "id": id }))
+            .await;
+    }
+}
+
+pub async fn runtime(cfg: &Config, action: Option<&str>, id: Option<&str>) -> Result<()> {
+    use cranium::llamacpp as lc;
+    match action {
+        None | Some("list") => {
+            let current = lc::current().map(|c| c.id);
+            let mut rows = vec![vec![
+                "".to_string(),
+                "ID".into(),
+                "BUILD".into(),
+                "BACKEND".into(),
+                "VERSION".into(),
+                "INSTALLED".into(),
+            ]];
+            for i in lc::installed() {
+                rows.push(vec![
+                    if Some(&i.id) == current.as_ref() {
+                        "*".into()
+                    } else {
+                        "".into()
+                    },
+                    i.id.clone(),
+                    i.build.clone(),
+                    i.backend.clone(),
+                    i.version.clone(),
+                    ago(i.installed_at),
+                ]);
+            }
+            table(rows);
+            println!(
+                "\nactive llama-server: {}",
+                cfg.llama_server_bin()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|e| e.to_string())
+            );
+            Ok(())
+        }
+        Some("use") => {
+            let id = id.ok_or_else(|| anyhow!("usage: cranium runtime use <id>"))?;
+            let i = lc::activate(id)?;
+            println!("now using {} ({})", i.id, i.version);
+            notify_daemon(cfg, &i.id).await;
+            Ok(())
+        }
+        Some("remove") => {
+            let id = id.ok_or_else(|| anyhow!("usage: cranium runtime remove <id>"))?;
+            lc::remove(id)?;
+            println!("removed {id}");
+            Ok(())
+        }
+        Some(other) => bail!("unknown action '{other}' (list, use, remove)"),
+    }
+}

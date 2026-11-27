@@ -738,6 +738,23 @@ impl Runner {
         !keys.is_empty()
     }
 
+    /// Unload idle models running on `engine` (busy ones finish first and are
+    /// replaced on their next load). Returns how many were unloaded.
+    pub fn unload_idle_engine(&self, engine: &str) -> usize {
+        let mut map = self.instances.lock().unwrap();
+        let keys: Vec<Key> = map
+            .iter()
+            .filter(|(_, i)| i.engine == engine && i.is_idle())
+            .map(|(k, _)| k.clone())
+            .collect();
+        for k in &keys {
+            if let Some(i) = map.remove(k) {
+                i.kill();
+            }
+        }
+        keys.len()
+    }
+
     pub fn shutdown(&self) {
         for (_, i) in self.instances.lock().unwrap().drain() {
             i.kill();

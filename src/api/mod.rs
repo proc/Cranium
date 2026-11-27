@@ -26,6 +26,10 @@ pub struct AppState {
     pub http: reqwest::Client,
     /// Connected servers; rebuilt when settings change.
     pub servers: std::sync::RwLock<Arc<crate::remote::Servers>>,
+    /// Last llama.cpp update check.
+    pub llama_update: std::sync::Mutex<Option<Value>>,
+    /// `llama-server --version` per binary path (it spawns a process).
+    pub llama_versions: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, String>>,
     /// Remote access (public listener, tunnels, dynamic DNS).
     pub public: crate::public::PublicService,
     /// Request statistics (in flight, completed, throughput).
@@ -87,6 +91,11 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/sources/sync", post(sync_sources))
         .route("/api/servers/start", post(start_server))
         .route("/api/runtime/mlx", post(install_mlx))
+        .route("/api/runtime/llama", get(llama_status))
+        .route("/api/runtime/llama/check", post(llama_check_now))
+        .route("/api/runtime/llama/install", post(llama_install))
+        .route("/api/runtime/llama/activate", post(llama_activate))
+        .route("/api/runtime/llama/{id}", delete(llama_remove))
         .route("/api/stats", get(stats_snapshot))
         .route("/api/stats/reset", post(stats_reset))
         .route("/metrics", get(metrics))
@@ -128,6 +137,8 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
         live: std::sync::RwLock::new(cfg.clone()),
         stats: Arc::new(crate::stats::Stats::default()),
         public: Default::default(),
+        llama_update: Default::default(),
+        llama_versions: Default::default(),
         ollama_fallback: Default::default(),
         app_fallback: Default::default(),
         runner: Runner::new(cfg.clone(), store.clone()),
@@ -158,6 +169,16 @@ pub async fn start(cfg: Config) -> anyhow::Result<Server> {
     );
     let runner = state.runner.clone();
     let state2 = state.clone();
+    // Check for llama.cpp updates now and every 6 hours.
+    {
+        let st = state.clone();
+        tokio::spawn(async move {
+            loop {
+                let _ = llama_check(&st, true).await;
+                tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+            }
+        });
+    }
     // Remote access (if enabled) comes up in the background.
     {
         let st = state.clone();
@@ -1056,4 +1077,170 @@ async fn preview_plan(State(s): S, Body(req): Body<PlanReq>) -> ApiResult<Json<V
         "memory_budget": s.runner.budget(),
         "problem": problem,
     })))
+}
+
+// ---------- Cranium-managed llama.cpp ----------
+
+impl AppState {
+    async fn llama_version(&self, path: &std::path::Path) -> Option<String> {
+        if let Some(v) = self.llama_versions.lock().unwrap().get(path) {
+            return Some(v.clone());
+        }
+        let v = crate::llamacpp::probe_version(path).await.ok()?;
+        self.llama_versions
+            .lock()
+            .unwrap()
+            .insert(path.to_path_buf(), v.clone());
+        Some(v)
+    }
+}
+
+/// Compare the active build with the channel's newest; optionally auto-install.
+async fn llama_check(s: &Arc<AppState>, background: bool) -> anyhow::Result<Value> {
+    let cfg = s.live.read().unwrap().clone();
+    let backend = crate::llamacpp::backend_for(&cfg);
+    let current = crate::llamacpp::current();
+    let result = crate::llamacpp::resolve(&cfg.llama_channel, &backend).await;
+    let info = match &result {
+        Ok(av) => {
+            let have = current
+                .as_ref()
+                .filter(|c| c.backend == backend)
+                .map(|c| c.number())
+                .unwrap_or(0);
+            json!({
+                "available": crate::llamacpp::build_number(&av.build) > have,
+                "build": av.build,
+                "release": av.release,
+                "channel": av.channel,
+                "backend": av.backend,
+                "size": av.asset.size + av.extra.as_ref().map_or(0, |e| e.size),
+                "checked_at": chrono::Utc::now(),
+            })
+        }
+        Err(e) => json!({ "error": format!("{e:#}"), "checked_at": chrono::Utc::now() }),
+    };
+    *s.llama_update.lock().unwrap() = Some(info.clone());
+    // Auto-update only replaces an existing managed install.
+    if background
+        && cfg.llama_auto_update
+        && current.is_some()
+        && info["available"] == true
+        && let Ok(av) = result
+    {
+        tracing::info!("auto-updating llama.cpp to {}", av.build);
+        if crate::llamacpp::install(&av, |_| {}).await.is_ok() {
+            s.runner.unload_idle_engine("llama.cpp");
+            return Box::pin(llama_check(s, false)).await;
+        }
+    }
+    Ok(info)
+}
+
+async fn llama_status(State(s): S) -> ApiResult<Json<Value>> {
+    let cfg = s.live.read().unwrap().clone();
+    let current = crate::llamacpp::current();
+    let system = crate::config::which("llama-server");
+    let active = cfg.llama_server_bin().ok();
+    let source = match (&cfg.llama_server, &active, &current) {
+        (Some(_), _, _) => "custom",
+        (None, Some(a), Some(c)) if *a == c.server_path() => "managed",
+        (None, Some(_), _) => "system",
+        _ => "none",
+    };
+    let active_version = match &active {
+        Some(p) => s.llama_version(p).await,
+        None => None,
+    };
+    let system_version = match &system {
+        Some(p) => s.llama_version(p).await,
+        None => None,
+    };
+    Ok(Json(json!({
+        "active": { "source": source, "path": active, "version": active_version },
+        "current": current,
+        "installed": crate::llamacpp::installed(),
+        "system": system.map(|p| json!({ "path": p, "version": system_version })),
+        "settings": {
+            "source": cfg.llama_source,
+            "channel": cfg.llama_channel,
+            "backend": cfg.llama_backend,
+            "auto_update": cfg.llama_auto_update,
+        },
+        "backends": crate::llamacpp::backends(),
+        "auto_backend": crate::llamacpp::auto_backend(),
+        "update": s.llama_update.lock().unwrap().clone(),
+    })))
+}
+
+async fn llama_check_now(State(s): S) -> ApiResult<Json<Value>> {
+    Ok(Json(llama_check(&s, false).await?))
+}
+
+#[derive(Deserialize, Default)]
+struct LlamaInstallReq {
+    /// A build like `b12816`; default = newest on the configured channel.
+    #[serde(default)]
+    build: Option<String>,
+}
+
+/// Install (or update to) a build; streams progress as NDJSON.
+async fn llama_install(State(s): S, Body(req): Body<LlamaInstallReq>) -> ApiResult {
+    let cfg = s.live.read().unwrap().clone();
+    let backend = crate::llamacpp::backend_for(&cfg);
+    let target = req.build.unwrap_or_else(|| cfg.llama_channel.clone());
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<Value>();
+    let st = s.clone();
+    tokio::spawn(async move {
+        let tx2 = tx.clone();
+        let run = async {
+            let av = crate::llamacpp::resolve(&target, &backend).await?;
+            let _ = tx2.send(
+                json!({ "status": format!("installing llama.cpp {} ({})", av.build, av.backend) }),
+            );
+            crate::llamacpp::install(&av, |p| {
+                let _ = tx2.send(serde_json::to_value(p).unwrap());
+            })
+            .await
+        };
+        match run.await {
+            Ok(inst) => {
+                let n = st.runner.unload_idle_engine("llama.cpp");
+                let _ = llama_check(&st, false).await;
+                let _ = tx.send(json!({ "status": "success", "done": true, "installed": inst, "restarted_models": n }));
+            }
+            Err(e) => {
+                let _ = tx.send(json!({ "error": format!("{e:#}") }));
+            }
+        }
+    });
+    let stream = async_stream::stream! {
+        while let Some(v) = rx.recv().await {
+            yield Ok::<_, std::convert::Infallible>(ndjson_line(&v));
+        }
+    };
+    Ok(Response::builder()
+        .header("content-type", "application/x-ndjson")
+        .body(AxBody::from_stream(stream))
+        .unwrap())
+}
+
+#[derive(Deserialize)]
+struct LlamaActivateReq {
+    id: String,
+}
+
+async fn llama_activate(State(s): S, Body(req): Body<LlamaActivateReq>) -> ApiResult<Json<Value>> {
+    let i = crate::llamacpp::activate(&req.id).map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    let n = s.runner.unload_idle_engine("llama.cpp");
+    let _ = llama_check(&s, false).await;
+    Ok(Json(json!({ "active": i, "restarted_models": n })))
+}
+
+async fn llama_remove(
+    State(_s): S,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> ApiResult<Json<Value>> {
+    crate::llamacpp::remove(&id).map_err(|e| ApiError::bad(format!("{e:#}")))?;
+    Ok(Json(json!({ "status": "removed" })))
 }

@@ -5,6 +5,7 @@ pub mod api;
 pub mod config;
 pub mod gguf;
 pub mod hf;
+pub mod llamacpp;
 pub mod mlx;
 pub mod plan;
 pub mod process;

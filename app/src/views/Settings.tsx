@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import MlxRuntime from "../components/MlxRuntime";
-import { CheckCircle2, FolderOpen, XCircle } from "lucide-react";
+import LlamaRuntime from "../components/LlamaRuntime";
+import { CheckCircle2, FolderOpen } from "lucide-react";
 import { Config, EngineInfo, api, fmtBytes, reveal } from "../api";
 import Sources from "../components/Sources";
 import RemoteAccess from "../components/RemoteAccess";
@@ -41,10 +42,7 @@ export default function Settings({ engine }: { engine: EngineInfo }) {
 
       <section className="settings-section">
         <h3>Engine</h3>
-        <div className="status-line">
-          {cfg.llama_server_resolved ? <CheckCircle2 size={16} className="ok" /> : <XCircle size={16} className="bad" />}
-          <span>{cfg.llama_server_resolved ? <>llama-server found at <code>{cfg.llama_server_resolved}</code></> : "llama-server not found"}</span>
-        </div>
+        <LlamaRuntime />
         <div className="status-line">
           <CheckCircle2 size={16} className="ok" />
           <span>
@@ -56,7 +54,7 @@ export default function Settings({ engine }: { engine: EngineInfo }) {
           Point any Ollama client at <code>{engine.url}</code>, or OpenAI clients at <code>{engine.url}/v1</code>.
         </p>
         <label className="field">
-          <span>llama-server path</span>
+          <span>Custom llama-server path (overrides the above)</span>
           <input className="mono" placeholder="Auto-detect from PATH" value={cfg.llama_server ?? ""} onChange={(e) => up({ llama_server: e.target.value || null })} />
         </label>
         <label className="field">
