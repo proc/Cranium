@@ -86,6 +86,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/models/settings", post(save_model_settings))
         .route("/api/models/plan", post(preview_plan))
         .route("/api/variants", get(variants))
+        .route("/api/hf/explore", get(hf_explore))
+        .route("/api/memory", get(memory))
+        .route("/api/hf/model", get(hf_model))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/sources", get(sources))
         .route("/api/sources/sync", post(sync_sources))
@@ -674,10 +677,11 @@ struct VariantsQ {
     repo: String,
 }
 
-/// Quantisations available in a Hugging Face repo, marking ones already installed.
+/// Quantisations available in a Hugging Face repo, marking ones already
+/// installed, with how each would run on this machine.
 async fn variants(State(s): S, Query(q): Query<VariantsQ>) -> ApiResult<Json<Value>> {
     let repo = store::strip_tag(&store::normalize(&q.repo)).to_string();
-    let (variants, projectors) = s.hub.variants(&repo, "main").await?;
+    let listing = s.hub.listing(&repo, "main").await?;
     let installed: Vec<String> = s
         .runner
         .store()
@@ -685,23 +689,107 @@ async fn variants(State(s): S, Query(q): Query<VariantsQ>) -> ApiResult<Json<Val
         .into_iter()
         .map(|m| m.name.to_lowercase())
         .collect();
-    let list: Vec<Value> = variants
+    let projector = listing.projectors.iter().map(|p| p.size).min().unwrap_or(0);
+    let default = crate::hf::default_tag(&listing.variants).map(str::to_string);
+    // Every quant shares the architecture: read one header to size the KV cache.
+    let header = match listing.format {
+        "gguf" => {
+            let probe = listing
+                .variants
+                .iter()
+                .find(|v| Some(&v.tag) == default.as_ref())
+                .or(listing.variants.first());
+            match probe {
+                Some(v) => s.hub.remote_header(&repo, "main", &v.files[0]).await.ok(),
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    let (mlx_arch, mlx_runs) = if listing.format == "mlx" {
+        let arch = s.hub.model_type(&repo, "main").await;
+        let runs = arch
+            .as_deref()
+            .and_then(|a| crate::mlx::supports(s.runner.config(), a));
+        (arch, runs)
+    } else {
+        (None, None)
+    };
+    let budget = s.runner.free_budget(None);
+    let list: Vec<Value> = listing
+        .variants
         .iter()
         .map(|v| {
-            let name = format!("{repo}:{}", v.tag);
+            let name = if listing.format == "mlx" {
+                repo.clone()
+            } else {
+                format!("{repo}:{}", v.tag)
+            };
+            let weights = v.size + projector;
+            let plan = (listing.format == "gguf")
+                .then(|| s.runner.plan_remote(header.as_deref(), weights));
+            let need = plan.as_ref().map_or(weights + weights / 10 + (1 << 30), |p| p.total_bytes());
             json!({
                 "name": name,
                 "tag": v.tag,
                 "size": v.size,
                 "files": v.files,
                 "installed": installed.contains(&name.to_lowercase()),
-                "default": crate::hf::default_tag(&variants).is_some_and(|d| d == v.tag),
+                "default": listing.format == "mlx" || default.as_deref() == Some(v.tag.as_str()),
+                "bits": crate::hf::bits_per_weight(&v.tag, v.size, header.as_deref()),
+                "memory": need,
+                "fits": need <= budget,
+                "plan": plan.map(|p| json!({ "ctx": p.ctx, "cache_type": p.cache_type, "kv_bytes": p.kv_bytes, "reason": p.reason })),
             })
         })
         .collect();
-    Ok(Json(
-        json!({ "repo": repo, "variants": list, "vision": !projectors.is_empty() }),
-    ))
+    let arch = header.as_ref().map(|h| {
+        let a = h.architecture().unwrap_or_default();
+        json!({
+            "architecture": a,
+            "context_length": h.context_length(),
+            "layers": h.get_u64(&format!("{a}.block_count")),
+            "experts": h.get_u64(&format!("{a}.expert_count")),
+            "experts_used": h.get_u64(&format!("{a}.expert_used_count")),
+            "name": h.get_str("general.name"),
+            "size_label": h.get_str("general.size_label"),
+            "license": h.get_str("general.license"),
+            "kv": crate::plan::kv_shape(h).map(|k| k.bytes(1, 2.0)),
+        })
+    });
+    Ok(Json(json!({
+        "repo": repo,
+        "format": listing.format,
+        "variants": list,
+        "vision": !listing.projectors.is_empty(),
+        "projector_size": projector,
+        "budget": budget,
+        "total_memory": s.runner.total_memory(),
+        "gpu": s.runner.memory_info().kind,
+        "mlx_supported": cfg!(all(target_os = "macos", target_arch = "aarch64")),
+        "mlx_arch": mlx_arch,
+        "mlx_runs": mlx_runs,
+        "header": arch,
+    })))
+}
+
+/// GPU memory: what models can use, what's in use, and the devices.
+async fn memory(State(s): S) -> ApiResult<Json<Value>> {
+    let r = s.runner.clone();
+    let info = tokio::task::spawn_blocking(move || r.memory_info())
+        .await
+        .map_err(|e| ApiError::bad(&e.to_string()))?;
+    Ok(Json(json!(info)))
+}
+
+async fn hf_explore(State(s): S, Query(q): Query<crate::hf::ExploreQ>) -> ApiResult<Json<Value>> {
+    let page = s.hub.explore(&q).await?;
+    Ok(Json(serde_json::to_value(page).unwrap()))
+}
+
+async fn hf_model(State(s): S, Query(q): Query<VariantsQ>) -> ApiResult<Json<Value>> {
+    let repo = store::strip_tag(&store::normalize(&q.repo)).to_string();
+    Ok(Json(s.hub.model_info(&repo).await?))
 }
 
 async fn get_config(State(s): S) -> ApiResult<Json<Value>> {
@@ -740,7 +828,8 @@ async fn get_config(State(s): S) -> ApiResult<Json<Value>> {
         "server": mlx_bin,
         "version": mlx_bin.as_deref().and_then(crate::mlx::version),
     });
-    v["system_memory"] = json!(s.runner.total_memory());
+    v["system_memory"] = json!(s.runner.memory_info().system);
+    v["memory"] = json!(s.runner.memory_info());
     v["install_hint"] = json!(crate::config::install_hint());
     v["models_dir"] = json!(crate::config::models_dir());
     Ok(Json(v))
@@ -757,6 +846,7 @@ async fn put_config(State(s): S, Body(mut v): Body<Value>) -> ApiResult<Json<Val
             "home",
             "models_dir",
             "system_memory",
+            "memory",
             "install_hint",
         ] {
             o.remove(k);

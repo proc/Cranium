@@ -214,7 +214,7 @@ function ModelPanel({ model, onClose, go }: { model?: Model; onClose: () => void
                 <dd>
                   {info.cranium.plan.reason}
                   <div className="muted small">
-                    ≈ {fmtBytes(info.cranium.plan.weights_bytes + info.cranium.plan.kv_bytes)} of {fmtBytes(info.cranium.memory_budget ?? 0)} model memory
+                    ≈ {fmtBytes(info.cranium.plan.weights_bytes + info.cranium.plan.kv_bytes)} of {fmtBytes(info.cranium.memory_budget ?? 0)} GPU memory
                   </div>
                 </dd>
               </>

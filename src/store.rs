@@ -399,7 +399,12 @@ impl Store {
             .collect();
         for f in m.files.iter().chain(m.mmproj.iter()) {
             if f.starts_with(&self.models) && !still_used.contains(f) {
-                let _ = std::fs::remove_file(f);
+                if f.is_dir() {
+                    // An MLX checkpoint folder we downloaded.
+                    let _ = std::fs::remove_dir_all(f);
+                } else {
+                    let _ = std::fs::remove_file(f);
+                }
                 // tidy empty dirs
                 let mut d = f.parent();
                 while let Some(dir) = d {

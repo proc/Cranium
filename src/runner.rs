@@ -157,7 +157,35 @@ pub struct Runner {
     instances: Mutex<HashMap<Key, Arc<Instance>>>,
     load_lock: tokio::sync::Mutex<()>,
     http: reqwest::Client,
-    total_memory: u64,
+    system_memory: u64,
+    /// GPUs llama.cpp uses, refreshed in the background.
+    gpu: std::sync::RwLock<GpuState>,
+    created: Instant,
+}
+
+#[derive(Default, Clone)]
+struct GpuState {
+    probed: bool,
+    devices: Vec<crate::gpu::Device>,
+    /// Memory our own models used when `devices[].free` was measured.
+    ours_at_probe: u64,
+}
+
+/// What limits model memory, for the UI.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct MemoryInfo {
+    /// `unified` (Apple Silicon), `vram` (discrete GPUs) or `system` (no GPU).
+    pub kind: &'static str,
+    /// GPU memory llama.cpp can use (or system RAM without a GPU).
+    pub total: u64,
+    /// What Cranium lets models use in total.
+    pub budget: u64,
+    /// What a new model could get right now.
+    pub free: u64,
+    /// Used by Cranium's loaded models.
+    pub used: u64,
+    pub system: u64,
+    pub devices: Vec<crate::gpu::Device>,
 }
 
 impl Runner {
@@ -173,7 +201,42 @@ impl Runner {
                 .timeout(Duration::from_secs(5))
                 .build()
                 .unwrap(),
-            total_memory: system_memory().unwrap_or(16 << 30),
+            system_memory: system_memory().unwrap_or(16 << 30),
+            gpu: Default::default(),
+            created: Instant::now(),
+        });
+        // GPU memory: probe now, then again whenever our models' footprint
+        // changes (discrete GPUs report live free VRAM) or every few minutes.
+        let weak = Arc::downgrade(&r);
+        std::thread::spawn(move || {
+            let mut last: Option<(Instant, u64)> = None;
+            loop {
+                let Some(r) = weak.upgrade() else { break };
+                let ours = r.used_memory();
+                let unified = r.gpu.read().unwrap().devices.iter().any(|d| d.unified());
+                let every = if unified { 300 } else { 30 };
+                let due = match last {
+                    None => true,
+                    Some((t, o)) => t.elapsed().as_secs() >= every || (!unified && o != ours),
+                };
+                if due {
+                    let devices = r
+                        .cfg
+                        .llama_server_bin()
+                        .ok()
+                        .and_then(|b| crate::gpu::probe(&b));
+                    let mut g = r.gpu.write().unwrap();
+                    // Keep the last good answer if llama-server is momentarily unavailable.
+                    if let Some(d) = devices {
+                        g.devices = d;
+                        g.ours_at_probe = ours;
+                    }
+                    g.probed = true;
+                    last = Some((Instant::now(), ours));
+                }
+                drop(r);
+                std::thread::sleep(Duration::from_secs(2));
+            }
         });
         let weak = Arc::downgrade(&r);
         tokio::spawn(async move {
@@ -188,8 +251,51 @@ impl Runner {
         r
     }
 
+    fn gpu_state(&self) -> GpuState {
+        // Right after start, wait briefly for the first probe so the first
+        // plan isn't made from system RAM.
+        while !self.gpu.read().unwrap().probed && self.created.elapsed() < Duration::from_secs(8) {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        self.gpu.read().unwrap().clone()
+    }
+
+    fn used_memory(&self) -> u64 {
+        self.instances
+            .lock()
+            .unwrap()
+            .values()
+            .map(|i| i.mem_bytes)
+            .sum()
+    }
+
+    /// Memory models can live in: total GPU memory llama.cpp reports, or
+    /// system RAM when there's no GPU.
     pub fn total_memory(&self) -> u64 {
-        self.total_memory
+        let g = self.gpu_state();
+        match g.devices.iter().map(|d| d.total).sum::<u64>() {
+            0 => self.system_memory,
+            n => n,
+        }
+    }
+
+    pub fn memory_info(&self) -> MemoryInfo {
+        let g = self.gpu_state();
+        MemoryInfo {
+            kind: if g.devices.is_empty() {
+                "system"
+            } else if g.devices.iter().any(|d| d.unified()) {
+                "unified"
+            } else {
+                "vram"
+            },
+            total: self.total_memory(),
+            budget: self.budget(),
+            free: self.free_budget(None),
+            used: self.used_memory(),
+            system: self.system_memory,
+            devices: g.devices,
+        }
     }
 
     pub fn config(&self) -> &Config {
@@ -264,7 +370,74 @@ impl Runner {
     /// Evict idle models (LRU first) until the new one fits.
     /// Memory Cranium lets models use in total.
     pub fn budget(&self) -> u64 {
-        self.total_memory * 3 / 4
+        let g = self.gpu_state();
+        let vram: u64 = g.devices.iter().map(|d| d.total).sum();
+        if vram == 0 {
+            // CPU only: leave a quarter of RAM for everything else.
+            self.system_memory * 3 / 4
+        } else if g.devices.iter().any(|d| d.unified()) {
+            // Metal's figure is already the GPU's share of unified memory.
+            vram
+        } else {
+            // Discrete VRAM: keep a little for the display and driver.
+            vram - (vram / 20).max(512 << 20)
+        }
+    }
+
+    /// Memory a model could get right now: our budget minus busy models,
+    /// and no more than what's free (plus idle models we'd evict).
+    pub fn free_budget(&self, except: Option<&str>) -> u64 {
+        let (mut busy, mut idle) = (0u64, 0u64);
+        for i in self
+            .instances
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|i| Some(i.manifest.name.as_str()) != except)
+        {
+            if i.is_idle() {
+                idle += i.mem_bytes
+            } else {
+                busy += i.mem_bytes
+            }
+        }
+        let mut budget = self.budget().saturating_sub(busy);
+        let g = self.gpu_state();
+        if !g.devices.is_empty() && !g.devices.iter().any(|d| d.unified()) {
+            // Discrete GPUs: what's free on the cards (other apps use VRAM
+            // too), corrected for models we loaded or unloaded since, plus
+            // idle models of ours we'd evict.
+            let free: u64 = g.devices.iter().map(|d| d.free).sum();
+            let ours = self.used_memory();
+            let free_now = (free + g.ours_at_probe).saturating_sub(ours);
+            budget = budget.min((free_now + idle).saturating_sub(256 << 20));
+        } else if let Some(avail) = available_memory() {
+            // Unified memory or CPU: limited by what the OS can hand out.
+            budget = budget.min((avail + idle).saturating_sub(2 << 30));
+        }
+        budget
+    }
+
+    /// Plan a model that isn't downloaded yet, from its GGUF header.
+    pub fn plan_remote(
+        &self,
+        info: Option<&crate::gguf::GgufInfo>,
+        weights: u64,
+    ) -> crate::plan::Plan {
+        let model_max = info
+            .and_then(|i| i.context_length())
+            .unwrap_or(4096)
+            .min(u32::MAX as u64) as u32;
+        crate::plan::plan(crate::plan::Inputs {
+            info,
+            weights,
+            model_max,
+            budget: self.free_budget(None),
+            requested: (self.cfg.default_ctx > 0).then_some(self.cfg.default_ctx),
+            auto_max: self.cfg.max_auto_ctx,
+            allow_q8: self.cfg.flash_attn != "off",
+            kv_types: None,
+        })
     }
 
     /// Decide context window and KV cache type for a llama.cpp model.
@@ -289,24 +462,7 @@ impl Runner {
             .or((self.cfg.default_ctx > 0).then_some(self.cfg.default_ctx));
         // Memory this model can actually get: our budget minus busy models,
         // and no more than what's free right now (plus idle models we'd evict).
-        let (mut busy, mut idle) = (0u64, 0u64);
-        for i in self
-            .instances
-            .lock()
-            .unwrap()
-            .values()
-            .filter(|i| i.manifest.name != m.name)
-        {
-            if i.is_idle() {
-                idle += i.mem_bytes
-            } else {
-                busy += i.mem_bytes
-            }
-        }
-        let mut budget = self.budget().saturating_sub(busy);
-        if let Some(avail) = available_memory() {
-            budget = budget.min((avail + idle).saturating_sub(2 << 30));
-        }
+        let budget = self.free_budget(Some(&m.name));
         let ooms = self.oom.lock().unwrap().get(&m.name).copied().unwrap_or(0);
         let auto_max = if embedding {
             self.cfg.max_auto_ctx.min(8192)

@@ -78,11 +78,21 @@ impl GgufInfo {
 
 pub fn read(path: &Path) -> Result<GgufInfo> {
     let f = std::fs::File::open(path)?;
-    let mut r = BufReader::with_capacity(1 << 16, f);
+    parse(BufReader::with_capacity(1 << 16, f), false)
+        .map_err(|e| anyhow::anyhow!("{}: {e}", path.display()))
+}
+
+/// Parse the header of a GGUF file that may be cut short (the first few MB
+/// of a remote file): keys up to the cut are returned.
+pub fn read_partial(bytes: &[u8]) -> Result<GgufInfo> {
+    parse(bytes, true)
+}
+
+fn parse<R: Read>(mut r: R, lenient: bool) -> Result<GgufInfo> {
     let mut magic = [0u8; 4];
     r.read_exact(&mut magic)?;
     if &magic != MAGIC {
-        bail!("{} is not a GGUF file", path.display());
+        bail!("not a GGUF file");
     }
     let version = u32(&mut r)?;
     if !(2..=3).contains(&version) {
@@ -92,10 +102,18 @@ pub fn read(path: &Path) -> Result<GgufInfo> {
     let kv_count = u64(&mut r)?;
     let mut metadata = Map::new();
     for _ in 0..kv_count {
-        let key = string(&mut r)?;
-        let ty = u32(&mut r)?;
-        let val = value(&mut r, ty)?;
-        metadata.insert(key, val);
+        let kv = (|| -> Result<(String, Value)> {
+            let key = string(&mut r)?;
+            let ty = u32(&mut r)?;
+            Ok((key, value(&mut r, ty)?))
+        })();
+        match kv {
+            Ok((k, v)) => {
+                metadata.insert(k, v);
+            }
+            Err(_) if lenient => break,
+            Err(e) => return Err(e),
+        }
     }
     Ok(GgufInfo {
         version,

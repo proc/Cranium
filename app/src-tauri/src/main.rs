@@ -46,6 +46,23 @@ fn reveal(path: String) -> Result<(), String> {
     r.map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// Open a web link in the default browser (http/https only).
+#[tauri::command]
+fn open_url(url: String) -> Result<(), String> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        return Err("only web links can be opened".into());
+    }
+    #[cfg(target_os = "macos")]
+    let r = cranium::process::command("open").arg(&url).spawn();
+    #[cfg(target_os = "windows")]
+    let r = cranium::process::command("rundll32")
+        .args(["url.dll,FileProtocolHandler", &url])
+        .spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let r = cranium::process::command("xdg-open").arg(&url).spawn();
+    r.map(|_| ()).map_err(|e| e.to_string())
+}
+
 fn chats_path() -> std::path::PathBuf {
     cranium::config::home().join("chats.json")
 }
@@ -132,7 +149,8 @@ fn main() {
             engine_info,
             reveal,
             load_chats,
-            save_chats
+            save_chats,
+            open_url
         ])
         .build(tauri::generate_context!())
         .expect("error while building Cranium");

@@ -589,7 +589,13 @@ pub fn mlx_info(dir: &Path) -> Option<MlxInfo> {
 }
 
 /// "Qwen3.8-35B-A3B-Distill" → "35B-A3B"; "Llama-3.2-3B-Instruct" → "3B".
-fn param_label(name: &str) -> Option<String> {
+/// "Qwen3-30B-A3B" style names: a mixture-of-experts model.
+pub fn is_moe_label(name: &str) -> bool {
+    param_label(name.rsplit('/').next().unwrap_or(name)).is_some_and(|p| p.contains("-A"))
+        || name.to_lowercase().contains("moe")
+}
+
+pub fn param_label(name: &str) -> Option<String> {
     let toks: Vec<&str> = name.split(['-', '_']).collect();
     let is_size = |t: &str| {
         let t = t.to_uppercase();

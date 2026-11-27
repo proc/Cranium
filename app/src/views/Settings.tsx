@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import MlxRuntime from "../components/MlxRuntime";
 import LlamaRuntime from "../components/LlamaRuntime";
 import { CheckCircle2, FolderOpen } from "lucide-react";
-import { Config, EngineInfo, api, fmtBytes, reveal } from "../api";
+import { Config, EngineInfo, api, fmtBytes, reveal, memoryLabel } from "../api";
 import Sources from "../components/Sources";
 import RemoteAccess from "../components/RemoteAccess";
 
@@ -141,7 +141,13 @@ export default function Settings({ engine }: { engine: EngineInfo }) {
             onChange={(e) => up({ extra_args: e.target.value.trim() ? e.target.value.split(/\s+/) : [] })}
           />
         </label>
-        {cfg.system_memory ? <p className="muted small">System memory: {fmtBytes(cfg.system_memory)}. Models are evicted beyond 75% of it.</p> : null}
+        {cfg.memory ? (
+          <p className="muted small">
+            {cfg.memory.kind === "system"
+              ? `No GPU found: models run on the CPU, using up to ${fmtBytes(cfg.memory.budget)} of ${fmtBytes(cfg.memory.system)} system memory.`
+              : `${memoryLabel(cfg.memory)}: ${fmtBytes(cfg.memory.total)}${cfg.memory.kind === "unified" ? ` (the GPU's share of ${fmtBytes(cfg.memory.system)} unified memory)` : ""}. Models are fully offloaded, so this is what limits them: context sizes are planned to fit it and idle models are unloaded beyond ${fmtBytes(cfg.memory.budget)}.`}
+          </p>
+        ) : null}
       </section>
 
       <section className="settings-section">

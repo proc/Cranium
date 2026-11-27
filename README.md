@@ -2,7 +2,7 @@
 
 A fast, single-binary frontend for [llama.cpp](https://github.com/ggml-org/llama.cpp), written in Rust. Think Ollama, but:
 
-- **Any GGUF on Hugging Face, directly.** `cranium pull owner/repo[:QUANT]`. You don't need a separate registry or to repackage models. Split GGUFs and vision projectors (`mmproj`) are handled automatically.
+- **Any GGUF on Hugging Face, directly.** `cranium pull owner/repo[:QUANT]`. On Apple Silicon, MLX repos work too (`cranium pull mlx-community/<model>`); they run on mlx-lm. You don't need a separate registry or to repackage models. Split GGUFs and vision projectors (`mmproj`) are handled automatically.
 - **Upstream llama.cpp, unmodified.** Cranium drives the official `llama-server`, so you get new model architectures and kernels the day llama.cpp ships them (`brew upgrade llama.cpp`).
 - **Drop-in compatible.** Speaks the Ollama API (`/api/*`) *and* the OpenAI API (`/v1/*`). The OpenAI endpoints are proxied byte for byte, so llama.cpp extensions like grammars, logprobs and rerank keep working.
 - **Pulls don't need a daemon.** Downloads resume, are checked against Hugging Face's SHA-256 and go straight into the model store.
@@ -47,7 +47,12 @@ cranium set qwen3-coder:30b kv= ubatch_size=        # clear back to automatic
 
 While a request runs, Cranium shows what the model is doing. In order: **loading model**, **queued** (all slots busy), **processing prompt N%** (from llama.cpp's prompt-progress reports, with processed and total tokens), and **generating** (tokens and live tok/s). You can see it in the chat, on each model in **Running**, and in **Stats**. Ollama-API clients can opt in with `"cranium_progress": true` to receive `cranium_progress` events. OpenAI-API clients get llama.cpp's `prompt_progress` only if they ask for it with `"return_progress": true`; otherwise it's removed from their stream.
 
-If a model runs out of GPU memory mid-request, Cranium detects the broken GPU backend from llama.cpp's log, restarts the model, and halves that model's automatic context next time. Automatic context sizing uses the memory *available* at load time (free plus reclaimable, plus idle Cranium models it can unload), not the machine's total.
+If a model runs out of GPU memory mid-request, Cranium detects the broken GPU backend from llama.cpp's log, restarts the model, and halves that model's automatic context next time. Models are fully offloaded to the GPU, so all memory planning uses **GPU memory**, not system RAM. Cranium asks llama.cpp (`llama-server --list-devices`) for each device's total and free memory: Metal's usable working set on Apple Silicon, or real VRAM on CUDA, Vulkan and ROCm, summed across GPUs.
+- **Unified memory (Apple Silicon):** a model is also limited by the RAM the OS can hand out (free plus reclaimable).
+- **Discrete GPUs:** Cranium uses the VRAM that's actually free, so other apps' usage counts. Free memory is re-measured whenever Cranium's own models change.
+- **No GPU reported:** Cranium falls back to system RAM.
+
+Idle Cranium models it can unload count as available. The **Running** tab shows the GPU, how much is used and how much the next model could get.
 
 ## Statistics
 
@@ -68,7 +73,11 @@ Cranium picks up models you already have in other apps, without copying or re-do
 `app/` holds the macOS/Windows/Linux desktop app, built with Tauri: a React UI on top of the Rust engine running in-process. If a `cranium serve` daemon is already running, the app attaches to it instead of starting its own engine.
 
 - **Chat**: streaming markdown with syntax highlighting, a collapsible "thinking" panel, image input for vision models (drop, paste or attach), editing and regenerating messages, per-chat system prompt and sampling settings, tok/s stats, and searchable chat history saved to `~/.cranium/chats.json`.
-- **Discover**: search Hugging Face, see every quantisation with its size and whether it fits in your memory, and download it with progress, cancel and resume.
+- **Discover**: browse Hugging Face for GGUF models, or MLX models on Apple Silicon.
+  - **Find:** trending, most downloaded, most liked, recently updated or newest. Filter by kind (chat, vision, code, reasoning, mixture of experts, embeddings), by size, by publisher, or to only models that fit your machine. Paste a Hugging Face link to open it directly.
+  - **Quantisations:** each one shows bits per weight and a quality tier, plus the memory it needs and the context Cranium would give it on your machine right now. That figure comes from the model's own GGUF header, read remotely before you download. Draft models and other helper files are hidden.
+  - **Repo pages:** the rendered model card, details (architecture, layers, experts, max context, KV cache per 1k tokens, license, base model), and every other GGUF or MLX version of the same base model.
+  - **Downloads:** run in the background with progress, cancel and resume.
 - **Models**: details, capabilities, the chat template, raw GGUF metadata, and custom variants (system prompt, context length, temperature, extra llama-server flags).
 - **Running**: loaded models, memory use against the eviction threshold, unload, and live llama-server logs.
 - **Settings**: engine, performance, Hugging Face token and storage settings.

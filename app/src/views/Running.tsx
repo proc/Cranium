@@ -1,19 +1,20 @@
 import { useEffect, useRef, useState } from "react";
 import { Power, ScrollText, X } from "lucide-react";
-import { Running as R, StatsSnapshot, api, fmtBytes, fmtDuration, shortName } from "../api";
+import { MemoryInfo, Running as R, StatsSnapshot, api, fmtBytes, fmtDuration, memoryLabel, shortName } from "../api";
 
 type Activity = StatsSnapshot["inflight"][number];
 
 export default function Running() {
   const [list, setList] = useState<R[] | null>(null);
   const [logsFor, setLogsFor] = useState<string | null>(null);
-  const [mem, setMem] = useState(0);
+  const [mem, setMem] = useState<MemoryInfo | null>(null);
   const [activity, setActivity] = useState<Activity[]>([]);
 
   useEffect(() => {
-    api.config().then((c) => setMem(c.system_memory ?? 0)).catch(() => {});
     let alive = true;
+    let n = 0;
     const tick = () => {
+      if (n++ % 3 === 0) api.memory().then((m) => alive && setMem(m)).catch(() => {});
       api.ps().then((r) => alive && setList(r)).catch(() => {});
       api.stats().then((s) => alive && setActivity(s.inflight)).catch(() => {});
     };
@@ -34,18 +35,32 @@ export default function Running() {
           <h1>Running</h1>
           <p className="muted">Models currently loaded in memory. Idle models unload automatically.</p>
         </header>
-        {mem > 0 && (
+        {mem && mem.total > 0 && (
           <div className="mem">
             <div className="row between small">
-              <span>Model memory</span>
+              <span>{memoryLabel(mem)}</span>
               <span className="muted">
-                {fmtBytes(used)} of {fmtBytes(mem)}
+                {fmtBytes(used)} of {fmtBytes(mem.total)} used by models · {fmtBytes(mem.free)} free for the next one
               </span>
             </div>
             <div className="progress">
-              <div style={{ width: `${Math.min(100, (used / mem) * 100)}%` }} />
-              <i className="budget" title="Eviction threshold (75%)" style={{ left: "75%" }} />
+              <div style={{ width: `${Math.min(100, (used / mem.total) * 100)}%` }} />
+              {mem.budget < mem.total && (
+                <i
+                  className="budget"
+                  title={`Idle models are unloaded beyond ${fmtBytes(mem.budget)}`}
+                  style={{ left: `${(mem.budget / mem.total) * 100}%` }}
+                />
+              )}
             </div>
+            {mem.devices.length > 1 && (
+              <div className="muted small">
+                {mem.devices.map((d) => `${d.id}: ${fmtBytes(d.free)} free of ${fmtBytes(d.total)}`).join(" · ")}
+              </div>
+            )}
+            {mem.kind === "system" && (
+              <div className="muted small">llama.cpp reports no GPU, so models run on the CPU and use system memory.</div>
+            )}
           </div>
         )}
         {list && list.length === 0 && <div className="muted pad">Nothing loaded. Models load on first use.</div>}

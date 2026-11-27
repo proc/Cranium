@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { Activity, Download, Gauge, Library, MessageSquare, Settings as SettingsIcon } from "lucide-react";
-import { EngineInfo, api, initEngine } from "./api";
+import { EngineInfo, api, inTauri, initEngine, openUrl } from "./api";
 import { loadChats, refreshModels, useStore } from "./store";
 import Chat from "./views/Chat";
 import Models from "./views/Models";
@@ -18,6 +18,20 @@ export default function App() {
   const [llamaMissing, setLlamaMissing] = useState<string | null>(null);
   const activePulls = useStore((s) => Object.values(s.pulls).filter((p) => !p.done).length);
   const running = useRunningCount(!!engine && !fatal);
+
+  // Web links open in the user's browser, not inside the app window.
+  useEffect(() => {
+    if (!inTauri) return;
+    const onClick = (e: MouseEvent) => {
+      const a = (e.target as HTMLElement | null)?.closest?.("a[href]") as HTMLAnchorElement | null;
+      if (a && /^https?:\/\//.test(a.href) && !a.href.startsWith(location.origin)) {
+        e.preventDefault();
+        openUrl(a.href);
+      }
+    };
+    document.addEventListener("click", onClick);
+    return () => document.removeEventListener("click", onClick);
+  }, []);
 
   useEffect(() => {
     (async () => {

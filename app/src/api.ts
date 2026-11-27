@@ -203,8 +203,88 @@ export type StatsSnapshot = {
   recent: { id: number; model: string; client?: string; endpoint: string; status: "ok" | "error" | "cancelled"; started_at: string; duration_ms: number; ttft_ms: number | null; prompt_tokens: number; gen_tokens: number; tok_per_sec: number | null; error?: string }[];
 };
 
+export type MemoryInfo = {
+  /** unified: Apple Silicon GPU; vram: discrete GPUs; system: no GPU (CPU only). */
+  kind: "unified" | "vram" | "system";
+  total: number;
+  budget: number;
+  free: number;
+  used: number;
+  system: number;
+  devices: { id: string; name: string; total: number; free: number }[];
+};
+
+/** "GPU memory" / "VRAM" / "System memory", with the device name. */
+export function memoryLabel(m: MemoryInfo | undefined | null): string {
+  if (!m) return "Memory";
+  if (m.kind === "system") return "System memory (no GPU found)";
+  const names = [...new Set(m.devices.map((d) => d.name))];
+  const what = m.kind === "unified" ? "GPU memory" : "VRAM";
+  return `${what} · ${m.devices.length > 1 ? `${m.devices.length}× ` : ""}${names.join(", ")}`;
+}
+
 export type SearchHit = { id: string; downloads: number; likes: number };
-export type Variant = { name: string; tag: string; size: number; files: string[]; installed: boolean; default: boolean };
+export type HfModel = {
+  id: string;
+  author: string;
+  format: "gguf" | "mlx";
+  downloads: number;
+  likes: number;
+  trending: number;
+  task: string;
+  flags: string[];
+  gated: boolean;
+  last_modified: string | null;
+  created_at: string | null;
+  params: number | null;
+  size_label: string | null;
+  architecture: string | null;
+  context_length: number | null;
+  license: string | null;
+  base_model: string | null;
+  languages: string[] | string | null;
+  library: string | null;
+  card?: string;
+  chat_template?: boolean;
+};
+export type ExploreQuery = { q?: string; format?: string; sort?: string; task?: string; author?: string; base?: string; cursor?: string; limit?: number };
+export type Variant = {
+  name: string;
+  tag: string;
+  size: number;
+  files: string[];
+  installed: boolean;
+  default: boolean;
+  bits: number | null;
+  memory: number;
+  fits: boolean;
+  plan: { ctx: number; cache_type: string; kv_bytes: number; reason: string } | null;
+};
+export type RepoFiles = {
+  repo: string;
+  format: "gguf" | "mlx";
+  variants: Variant[];
+  vision: boolean;
+  projector_size: number;
+  budget: number;
+  total_memory: number;
+  gpu?: "unified" | "vram" | "system";
+  mlx_supported: boolean;
+  mlx_arch?: string | null;
+  /** Whether the installed mlx-lm implements this architecture (null: unknown). */
+  mlx_runs?: boolean | null;
+  header: {
+    architecture: string;
+    context_length: number | null;
+    layers: number | null;
+    experts: number | null;
+    experts_used: number | null;
+    name: string | null;
+    size_label: string | null;
+    license: string | null;
+    kv: number | null;
+  } | null;
+};
 
 export type Config = {
   host: string;
@@ -222,6 +302,7 @@ export type Config = {
   home?: string;
   models_dir?: string;
   system_memory?: number;
+  memory?: MemoryInfo;
   install_hint?: string;
   mlx?: { supported: boolean; server: string | null; version: string | null };
   import_ollama: boolean;
@@ -309,9 +390,15 @@ export const api = {
     req<{ lines: string[] }>("GET", `/api/logs?model=${encodeURIComponent(model)}&lines=${lines}`).then((r) => r.lines),
   search: (q: string, limit = 30) =>
     req<{ results: SearchHit[] }>("GET", `/api/search?q=${encodeURIComponent(q)}&limit=${limit}`).then((r) => r.results),
-  variants: (repo: string) =>
-    req<{ repo: string; variants: Variant[]; vision: boolean }>("GET", `/api/variants?repo=${encodeURIComponent(repo)}`),
+  variants: (repo: string) => req<RepoFiles>("GET", `/api/variants?repo=${encodeURIComponent(repo)}`),
+  explore: (q: ExploreQuery) => {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(q)) if (v !== undefined && v !== "") p.set(k, String(v));
+    return req<{ results: HfModel[]; next: string | null }>("GET", `/api/hf/explore?${p}`);
+  },
+  hfModel: (repo: string) => req<HfModel>("GET", `/api/hf/model?repo=${encodeURIComponent(repo)}`),
   config: () => req<Config>("GET", "/api/config"),
+  memory: () => req<MemoryInfo>("GET", "/api/memory"),
   saveConfig: (c: Config) => req<{ restart_required: boolean }>("PUT", "/api/config", c),
   sources: () => req<{ imports: ImportSource[]; servers: ServerStatus[] }>("GET", "/api/sources"),
   syncSources: () => req("POST", "/api/sources/sync"),
@@ -334,6 +421,33 @@ export const api = {
   pull: (model: string, signal?: AbortSignal) => stream("/api/pull", { model }, signal),
   chat: (body: unknown, signal?: AbortSignal) => stream("/api/chat", body, signal),
 };
+
+/** Open a web link in the user's browser. */
+export async function openUrl(url: string) {
+  if (inTauri) await invoke("open_url", { url });
+  else window.open(url, "_blank", "noopener");
+}
+
+export function fmtAgo(iso: string | null | undefined): string {
+  if (!iso) return "";
+  const s = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (s < 3600) return `${Math.max(1, Math.round(s / 60))}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  if (s < 86400 * 30) return `${Math.round(s / 86400)}d ago`;
+  if (s < 86400 * 365) return `${Math.round(s / 86400 / 30)}mo ago`;
+  return `${(s / 86400 / 365).toFixed(1)}y ago`;
+}
+
+export function fmtParams(n: number | null | undefined): string {
+  if (!n) return "";
+  if (n >= 1e9) return `${(n / 1e9).toFixed(n >= 1e11 ? 0 : 1).replace(/\.0$/, "")}B`;
+  return `${Math.round(n / 1e6)}M`;
+}
+
+export function fmtCtx(n: number | null | undefined): string {
+  if (!n) return "";
+  return n >= 1024 ? `${Math.round(n / 1024)}k` : String(n);
+}
 
 export async function reveal(path: string) {
   if (inTauri) await invoke("reveal", { path });

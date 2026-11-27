@@ -37,3 +37,26 @@ export function renderMarkdown(md: string): string {
   const html = marked.parse(closeFences(md), { async: false }) as string;
   return DOMPurify.sanitize(html, { ADD_ATTR: ["target"] });
 }
+
+/**
+ * A Hugging Face model card: relative links and images point at the repo,
+ * and every link opens outside the app.
+ */
+export function renderCard(md: string, repo: string): string {
+  const html = renderMarkdown(md);
+  const doc = new DOMParser().parseFromString(`<div>${html}</div>`, "text/html");
+  const abs = (u: string, kind: "resolve" | "blob") =>
+    /^(https?:|data:|mailto:|#)/i.test(u) ? u : `https://huggingface.co/${repo}/${kind}/main/${u.replace(/^\.?\//, "")}`;
+  doc.querySelectorAll("img").forEach((img) => {
+    const src = img.getAttribute("src");
+    if (src) img.setAttribute("src", abs(src, "resolve"));
+    img.setAttribute("loading", "lazy");
+  });
+  doc.querySelectorAll("a").forEach((a) => {
+    const href = a.getAttribute("href");
+    if (href && !href.startsWith("#")) a.setAttribute("href", abs(href, "blob"));
+    a.setAttribute("target", "_blank");
+    a.setAttribute("rel", "noreferrer");
+  });
+  return doc.body.firstElementChild!.innerHTML;
+}
