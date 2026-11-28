@@ -42,7 +42,10 @@ pub struct KvShape {
 impl KvShape {
     pub fn bytes(&self, ctx: u32, per_elem: f64) -> u64 {
         let ctx = ctx as u64;
-        let elems = self.full_per_token * ctx + self.swa_per_token * ctx.min(self.window.max(1));
+        // llama.cpp keeps `window × sequences + ubatch` cells per sliding
+        // layer (unified cache); assume the default 2 sequences and 1024 ubatch.
+        let swa_cells = if self.window > 0 { self.window * 2 + 1024 } else { 1 };
+        let elems = self.full_per_token * ctx + self.swa_per_token * ctx.min(swa_cells);
         (elems as f64 * per_elem) as u64
     }
 }
@@ -86,6 +89,11 @@ fn swa_pattern(arch: &str) -> Option<u64> {
     }
 }
 
+/// Sliding flags for "every Nth layer is full attention".
+fn every(n: u64, layers: u64) -> Vec<bool> {
+    (0..layers).map(|i| (i + 1) % n != 0).collect()
+}
+
 pub fn kv_shape(info: &GgufInfo) -> Option<KvShape> {
     let arch = info.architecture()?.to_string();
     let get = |k: &str| info.metadata.get(&format!("{arch}.{k}"));
@@ -109,7 +117,14 @@ pub fn kv_shape(info: &GgufInfo) -> Option<KvShape> {
     let first_mtp = layers.saturating_sub(num("nextn_predict_layers").unwrap_or(0));
 
     let window = num("attention.sliding_window").unwrap_or(0);
-    let swa_every = if window > 0 { swa_pattern(&arch) } else { None };
+    // Which layers slide: a per-layer bool array (true = sliding) when the
+    // GGUF has one, else 1 in N full layers (stored or known per arch).
+    let swa_layers: Option<Vec<bool>> = match get("attention.sliding_window_pattern") {
+        _ if window == 0 => None,
+        Some(Value::Array(a)) => Some(a.iter().map(|v| v.as_bool().unwrap_or(false)).collect()),
+        Some(v) => v.as_u64().filter(|n| *n > 0).or_else(|| swa_pattern(&arch)).map(|n| every(n, layers)),
+        None => swa_pattern(&arch).map(|n| every(n, layers)),
+    };
 
     let mut shape = KvShape {
         window,
@@ -130,9 +145,10 @@ pub fn kv_shape(info: &GgufInfo) -> Option<KvShape> {
             continue; // linear-attention layer: fixed-size state, no KV growth
         }
         let elems = h * (kdim + vdim);
-        match swa_every {
-            Some(n) if (i + 1) % n != 0 => shape.swa_per_token += elems,
-            _ => shape.full_per_token += elems,
+        if swa_layers.as_ref().is_some_and(|l| l.get(i as usize) == Some(&true)) {
+            shape.swa_per_token += elems;
+        } else {
+            shape.full_per_token += elems;
         }
     }
     (shape.full_per_token + shape.swa_per_token > 0).then_some(shape)
@@ -361,6 +377,19 @@ mod tests {
             s.bytes(100_000, 1.0) - s.bytes(50_000, 1.0),
             s.full_per_token * 50_000
         );
+
+        // Per-layer pattern array (inkling2): 1 in 6 layers full.
+        let mut pat = vec![true; 48];
+        for i in (5..48).step_by(6) {
+            pat[i] = false;
+        }
+        let k = info(
+            "inkling2",
+            json!({"block_count": 48, "attention.head_count": 24, "attention.head_count_kv": 8, "attention.key_length": 128, "attention.value_length": 128, "attention.sliding_window": 1024, "attention.sliding_window_pattern": pat}),
+        );
+        let s = kv_shape(&k).unwrap();
+        assert_eq!(s.full_per_token, 8 * 8 * 256);
+        assert_eq!(s.swa_per_token, 40 * 8 * 256);
 
         let h = info(
             "qwen3next",
