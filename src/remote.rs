@@ -69,6 +69,9 @@ pub struct RemoteModel {
     pub parameter_size: Option<String>,
     pub quantization: Option<String>,
     pub context_length: Option<u64>,
+    /// The window the server has it loaded with right now (LM Studio), when known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loaded_context_length: Option<u64>,
     pub format: Option<String>,
     pub vision: bool,
     pub tools: bool,
@@ -201,6 +204,9 @@ impl Servers {
             Ok(None) => (false, None, catalog),
             Err(e) => (false, Some(format!("{e:#}")), catalog),
         };
+        if online && s.kind == "lmstudio" {
+            self.lmstudio_loaded(s, &mut models).await;
+        }
         models.sort_by_key(|a| a.id.to_lowercase());
         self.cache.lock().unwrap().insert(
             s.id.clone(),
@@ -212,6 +218,31 @@ impl Servers {
             },
         );
         (models, online, error)
+    }
+
+    /// LM Studio's own API says which models are loaded and with what context
+    /// window; its OpenAI-style list doesn't. Best effort: older versions lack it.
+    async fn lmstudio_loaded(&self, s: &ServerCfg, models: &mut [RemoteModel]) {
+        let root = s.v1();
+        let root = root.trim_end_matches("/v1");
+        let rb = self
+            .http
+            .get(format!("{root}/api/v0/models"))
+            .timeout(Duration::from_secs(3));
+        let Ok(resp) = self.auth(s, rb).send().await else { return };
+        let Ok(v) = resp.json::<Value>().await else { return };
+        for e in v["data"].as_array().into_iter().flatten() {
+            let Some(id) = e["id"].as_str() else { continue };
+            let loaded = e["state"].as_str().is_none_or(|st| st == "loaded");
+            for m in models.iter_mut().filter(|m| m.id == id || same_model(&m.id, id)) {
+                if m.context_length.is_none() {
+                    m.context_length = e["max_context_length"].as_u64();
+                }
+                if loaded {
+                    m.loaded_context_length = e["loaded_context_length"].as_u64();
+                }
+            }
+        }
     }
 
     pub async fn all_models(&self) -> Vec<RemoteModel> {
@@ -342,6 +373,7 @@ fn bare(s: &ServerCfg, id: &str) -> RemoteModel {
         parameter_size: None,
         quantization: None,
         context_length: None,
+        loaded_context_length: None,
         format: None,
         vision: false,
         tools: false,
@@ -509,7 +541,7 @@ fn from_hf_dir(s: &ServerCfg, id: &str, dir: &std::path::Path) -> RemoteModel {
         .as_str()
         .or(text["model_type"].as_str())
         .map(str::to_string);
-    m.context_length = text["max_position_embeddings"].as_u64();
+    m.context_length = crate::sources::hf_context_length(text);
     m.vision = cfg["vision_config"].is_object();
     if let Some(q) = cfg.get("quantization").or(cfg.get("quantization_config"))
         && let Some(bits) = q["bits"].as_u64()

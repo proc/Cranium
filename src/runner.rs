@@ -62,6 +62,8 @@ pub struct Instance {
     /// Set when the GPU backend failed (e.g. out of memory); the process may
     /// still be running but can't serve requests anymore.
     broken: Arc<std::sync::atomic::AtomicBool>,
+    /// Stops the process at next launch if Cranium dies without stopping it.
+    _tracked: Option<crate::process::Tracked>,
 }
 
 impl Instance {
@@ -520,6 +522,30 @@ impl Runner {
     }
 
     /// Decide context window and KV cache type for a llama.cpp model.
+    /// The context window a chat request to this model gets: the running
+    /// instance's when loaded, else what loading it now would choose. MLX has
+    /// no fixed window, so its model maximum stands.
+    pub fn served_ctx(&self, m: &Manifest) -> Option<u64> {
+        if m.details.embedding {
+            return None;
+        }
+        let running = self
+            .instances
+            .lock()
+            .unwrap()
+            .values()
+            .find(|i| i.manifest.name == m.name && !i.key.embedding)
+            .map(|i| i.ctx);
+        if let Some(ctx) = running.filter(|c| *c > 0) {
+            return Some(ctx as u64);
+        }
+        if m.is_mlx() {
+            return m.details.context_length;
+        }
+        self.plan_for(m, &LoadOpts::default(), false)
+            .map(|p| p.ctx as u64)
+    }
+
     pub fn plan_for(
         &self,
         m: &Manifest,
@@ -800,6 +826,7 @@ impl Runner {
             .spawn()
             .with_context(|| format!("starting {}", bin.display()))?;
         let pid = child.id();
+        let tracked = crate::process::track(pid);
 
         let logs = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_LINES)));
         let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -872,6 +899,7 @@ impl Runner {
             logs,
             broken,
             manifest,
+            _tracked: tracked,
         };
 
         let started = Instant::now();

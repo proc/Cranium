@@ -55,6 +55,14 @@ struct Found {
     format: &'static str,
 }
 
+/// A Hugging Face config's context window. Most use `max_position_embeddings`;
+/// some (Inkling) only give `model_max_length`.
+pub fn hf_context_length(text: &Value) -> Option<u64> {
+    ["max_position_embeddings", "model_max_length", "max_sequence_length", "seq_length"]
+        .iter()
+        .find_map(|k| text[*k].as_u64())
+}
+
 pub fn ollama_dir() -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("OLLAMA_MODELS") {
         return Some(PathBuf::from(p));
@@ -177,10 +185,16 @@ pub fn sync(store: &Store, cfg: &Config) -> Result<SyncReport> {
             continue;
         }
         // Unchanged → keep (preserves any customisation the user made).
-        if existing
+        if let Some(m) = existing
             .iter()
-            .any(|m| m.name == f.name && m.digest == f.digest)
+            .find(|m| m.name == f.name && m.digest == f.digest)
         {
+            // Imported before we remembered what the model came with.
+            if m.defaults.is_none() && !f.params.is_empty() {
+                let mut m = m.clone();
+                m.defaults = Some(f.params.clone());
+                let _ = store.save(&m);
+            }
             continue;
         }
         let (details, size) = if f.format == "mlx" {
@@ -220,6 +234,7 @@ pub fn sync(store: &Store, cfg: &Config) -> Result<SyncReport> {
             size,
             digest: f.digest,
             created_at,
+            defaults: (!f.params.is_empty()).then(|| f.params.clone()),
             params: f.params,
         };
         if let Err(e) = store.save(&m) {
@@ -576,7 +591,7 @@ pub fn mlx_info(dir: &Path) -> Option<MlxInfo> {
         architecture: arch,
         parameter_size: param_label(&dir.file_name()?.to_string_lossy()),
         quantization,
-        context_length: text["max_position_embeddings"].as_u64(),
+        context_length: hf_context_length(text),
         embedding: false,
         // mlx-lm is text-only, so don't offer image input even if the checkpoint has a vision tower.
         vision: false,

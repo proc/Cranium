@@ -13,9 +13,12 @@ use axum::response::Response;
 use futures::StreamExt;
 use serde_json::{Value, json};
 
-fn model_json(m: &crate::store::Manifest) -> Value {
+fn model_json(m: &crate::store::Manifest, runner: &crate::runner::Runner) -> Value {
+    // What a chat request actually gets; `meta.context_length` is the model's maximum.
+    let served = runner.served_ctx(m);
     json!({
         "id": m.name,
+        "loaded_context_length": served,
         "object": "model",
         "created": m.created_at.timestamp(),
         "owned_by": m.source.strip_prefix("hf:").and_then(|r| r.split('/').next()).unwrap_or("local"),
@@ -24,6 +27,7 @@ fn model_json(m: &crate::store::Manifest) -> Value {
             "architecture": m.details.architecture,
             "quantization": m.details.quantization,
             "context_length": m.details.context_length,
+            "loaded_context_length": served,
         }
     })
 }
@@ -31,6 +35,7 @@ fn model_json(m: &crate::store::Manifest) -> Value {
 fn remote_json(r: &crate::remote::RemoteModel) -> Value {
     json!({
         "id": r.name,
+        "loaded_context_length": r.loaded_context_length,
         "object": "model",
         "created": 0,
         "owned_by": r.server_name,
@@ -39,13 +44,14 @@ fn remote_json(r: &crate::remote::RemoteModel) -> Value {
             "architecture": r.architecture,
             "quantization": r.quantization,
             "context_length": r.context_length,
+            "loaded_context_length": r.loaded_context_length,
             "server": r.server,
         }
     })
 }
 
 pub async fn models(State(s): S) -> ApiResult<Json<Value>> {
-    let mut data: Vec<Value> = s.runner.store().list()?.iter().map(model_json).collect();
+    let mut data: Vec<Value> = s.runner.store().list()?.iter().map(|m| model_json(m, &s.runner)).collect();
     data.extend(s.remote_models().await.iter().map(remote_json));
     Ok(Json(json!({ "object": "list", "data": data })))
 }
@@ -59,7 +65,7 @@ pub async fn model(State(s): S, Path(id): Path<String>) -> ApiResult<Json<Value>
             .ok_or_else(|| ApiError(StatusCode::NOT_FOUND, format!("model '{id}' not found")))?;
         return Ok(Json(remote_json(r)));
     }
-    Ok(Json(model_json(&s.runner.store().resolve(&id)?)))
+    Ok(Json(model_json(&s.runner.store().resolve(&id)?, &s.runner)))
 }
 
 pub async fn proxy(State(s): S, uri: Uri, body: Bytes) -> ApiResult {

@@ -438,6 +438,7 @@ impl Hub {
             digest,
             created_at: chrono::Utc::now(),
             params: ModelParams::default(),
+            defaults: None,
             format: "gguf".into(),
         };
         on(Progress::status("writing manifest"));
@@ -491,6 +492,7 @@ impl Hub {
             digest,
             created_at: chrono::Utc::now(),
             params: ModelParams::default(),
+            defaults: None,
             format: "mlx".into(),
         };
         on(Progress::status("writing manifest"));

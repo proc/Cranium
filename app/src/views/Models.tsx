@@ -102,8 +102,8 @@ export default function Models({ go }: { go: (v: View) => void }) {
               </tr>
             </thead>
             <tbody>
-              {shown.map((m) => (
-                <tr key={m.name} className={`${selected === m.name ? "on" : ""} ${running[m.name] === "ready" ? "loaded" : ""}`} onClick={() => setSelected(m.name)}>
+              {shown.map((m, i) => (
+                <tr key={`${m.name}#${i}`} className={`${selected === m.name ? "on" : ""} ${running[m.name] === "ready" ? "loaded" : ""}`} onClick={() => setSelected(m.name)}>
                   <td>
                     <div className="row gap4">
                       <span className="strong">{shortName(m.name)}</span>

@@ -34,6 +34,17 @@ pub struct ModelParams {
     pub load: LoadSettings,
 }
 
+impl ModelParams {
+    /// Nothing set at all.
+    pub fn is_empty(&self) -> bool {
+        self.num_ctx.is_none()
+            && self.system.is_none()
+            && self.options.is_empty()
+            && self.extra_args.is_empty()
+            && self.load.is_default()
+    }
+}
+
 /// Per-model engine settings. Every field is optional; `None` means
 /// "automatic" (Cranium decides) or "use the global setting".
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -184,6 +195,10 @@ pub struct Manifest {
     pub created_at: DateTime<Utc>,
     #[serde(default)]
     pub params: ModelParams,
+    /// The settings the model came with (e.g. an Ollama model's parameters
+    /// and system prompt), so "back to default" can restore them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub defaults: Option<ModelParams>,
     /// `gguf` (llama.cpp) or `mlx` (a Hugging Face-style folder run by mlx-lm).
     #[serde(default = "gguf_format", skip_serializing_if = "is_gguf")]
     pub format: String,
@@ -477,6 +492,7 @@ impl Store {
             digest,
             created_at: Utc::now(),
             params,
+            defaults: None,
             format: "gguf".into(),
         };
         self.save(&m)?;

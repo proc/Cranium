@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Settings2, X } from "lucide-react";
+import { X } from "lucide-react";
 import { Model, ShowInfo, api, shortName } from "../api";
 import ModelSettings from "./ModelSettings";
 
@@ -10,6 +10,7 @@ export default function ModelSettingsDialog({ model, onClose }: { model: Model; 
   const [error, setError] = useState<string | null>(null);
   const dirty = useRef(false);
   const mlx = model.details.format === "mlx";
+  const d = model.details;
 
   useEffect(() => {
     api.show(model.name).then(setInfo).catch((e) => setError(e.message));
@@ -30,36 +31,41 @@ export default function ModelSettingsDialog({ model, onClose }: { model: Model; 
     return () => window.removeEventListener("keydown", onKey);
   });
 
+  const facts = [d.parameter_size, d.quantization_level, d.format?.toUpperCase(), d.family].filter(Boolean);
+
   return (
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && close()}>
-      <div className="modal" role="dialog" aria-modal="true" aria-label={`Settings for ${model.name}`}>
-        <div className="modal-head">
-          <Settings2 size={18} className="accent-text" />
+      <div className="modal ms-modal" role="dialog" aria-modal="true" aria-label={`Settings for ${model.name}`}>
+        <div className="ms-head">
           <div className="grow" style={{ minWidth: 0 }}>
-            <h3 className="ellipsis">{shortName(model.name)}</h3>
-            <div className="muted small">
-              Applied when the model loads{loaded ? " — it's loaded now, so saving reloads it on its next request" : ""}. Empty fields use automatic or
-              global defaults.
+            <div className="row gap wrap">
+              <h3 className="ellipsis">{shortName(model.name)}</h3>
+              {loaded && (
+                <span className="state-chip loaded">
+                  <i /> Loaded
+                </span>
+              )}
+            </div>
+            <div className="row gap4 wrap ms-facts">
+              {facts.map((f) => (
+                <span key={f} className="cap">
+                  {f}
+                </span>
+              ))}
+              <span className="muted small ellipsis" title={model.name}>
+                {model.name}
+              </span>
             </div>
           </div>
           <button className="icon-btn" onClick={close} title="Close (Esc)">
             <X size={16} />
           </button>
         </div>
-        <div className="modal-body">
-          {error && <div className="banner err">{error}</div>}
-          {!info && !error && <div className="muted pad">Loading settings…</div>}
-          {info && (
-            <ModelSettings
-              key={model.name}
-              model={model}
-              info={info}
-              mlx={mlx}
-              loaded={loaded}
-              onDirtyChange={(d) => (dirty.current = d)}
-            />
-          )}
-        </div>
+        {error && <div className="banner err" style={{ margin: 16 }}>{error}</div>}
+        {!info && !error && <div className="muted pad">Loading settings…</div>}
+        {info && <ModelSettings key={model.name} model={model} info={info} mlx={mlx} loaded={loaded} onDirtyChange={(v) => {
+          dirty.current = v;
+        }} />}
       </div>
     </div>
   );

@@ -81,6 +81,7 @@ impl AppState {
                 digest: String::new(),
                 created_at: chrono::Utc::now(),
                 params: ModelParams::default(),
+                defaults: None,
                 details: Details::default(),
                 format: "remote".into(),
             };

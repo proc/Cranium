@@ -326,6 +326,8 @@ struct Running {
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     tls_handle: Option<axum_server::Handle<SocketAddr>>,
     children: Vec<tokio::process::Child>,
+    /// Stops the children at next launch if Cranium dies without stopping them.
+    tracked: Vec<crate::process::Tracked>,
     tasks: Vec<tokio::task::JoinHandle<()>>,
     upnp: Option<(igd_next::aio::Gateway<igd_next::aio::tokio::Tokio>, u16)>,
 }
@@ -398,6 +400,7 @@ impl PublicService {
                 let _ = c.start_kill();
                 let _ = tokio::time::timeout(Duration::from_secs(5), c.wait()).await;
             }
+            r.tracked.clear();
             if let Some((gw, port)) = r.upnp.take() {
                 let _ = gw
                     .remove_port(igd_next::PortMappingProtocol::TCP, port)
@@ -412,6 +415,7 @@ impl PublicService {
             shutdown: None,
             tls_handle: None,
             children: vec![],
+            tracked: vec![],
             tasks: vec![],
             upnp: None,
         };
@@ -517,6 +521,7 @@ impl PublicService {
             format!("https://{host}:{port}")
         };
         self.watch_output(&mut child, run, None);
+        run.tracked.extend(crate::process::track(child.id()));
         run.children.push(child);
         // Give it a moment to fail fast (e.g. Funnel not allowed for this node).
         tokio::time::sleep(Duration::from_secs(3)).await;
@@ -574,6 +579,7 @@ impl PublicService {
             run,
             if named.is_none() { Some(tx) } else { None },
         );
+        run.tracked.extend(crate::process::track(child.id()));
         run.children.push(child);
         if let Some(host) = named.and(p.cloudflare_hostname.clone()) {
             self.set(|s| {

@@ -136,6 +136,12 @@ impl Server {
 
 /// Bind and start serving in the background (used by the CLI daemon and the desktop app).
 pub async fn start(cfg: Config) -> anyhow::Result<Server> {
+    // Models and tunnels a killed Cranium left running would hold GPU memory
+    // and ports this one needs.
+    let reaped = tokio::task::spawn_blocking(crate::process::reap_leftovers).await.unwrap_or(0);
+    if reaped > 0 {
+        tracing::info!("stopped {reaped} process(es) left running by an earlier Cranium");
+    }
     let store = store::Store::open()?;
     let hub = Arc::new(Hub::new(&cfg)?);
     let runner = Runner::new(cfg.clone(), store.clone());
@@ -467,7 +473,7 @@ pub async fn show(State(s): S, Body(req): Body<NameReq>) -> ApiResult<Json<Value
             "cranium": {
                 "name": r.name, "source": format!("server:{}", r.server), "server_name": r.server_name,
                 "remote_id": r.id, "files": [], "mmproj": null, "size": r.size.unwrap_or(0),
-                "context_length": r.context_length, "params": {},
+                "context_length": r.context_length, "loaded_context_length": r.loaded_context_length, "params": {}, "defaults": {},
             }
         })));
     }
@@ -507,7 +513,9 @@ pub async fn show(State(s): S, Body(req): Body<NameReq>) -> ApiResult<Json<Value
             "mmproj": m.mmproj,
             "size": m.size,
             "context_length": m.details.context_length,
+            "loaded_context_length": s.runner.served_ctx(&m),
             "params": m.params,
+            "defaults": m.defaults.clone().unwrap_or_default(),
         }
     })))
 }

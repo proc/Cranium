@@ -80,6 +80,8 @@ export type ShowInfo = {
     size: number;
     context_length: number | null;
     params: ModelParams;
+    /** What the model came with (e.g. imported Ollama parameters). */
+    defaults?: ModelParams;
     plan?: Plan | null;
     memory_budget?: number;
   };
