@@ -138,9 +138,18 @@ impl Server {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
         }
-        let _ = (&mut self.task).await;
-        self.state.public.stop().await;
+        // Kill model processes first so nothing is left behind even if the
+        // rest of shutdown is cut short.
         self.runner.shutdown();
+        // Graceful shutdown waits for every open connection (streams, SSE,
+        // keep-alives) to close; don't let a client hold quitting hostage.
+        if tokio::time::timeout(std::time::Duration::from_secs(2), &mut self.task)
+            .await
+            .is_err()
+        {
+            self.task.abort();
+        }
+        self.state.public.stop().await;
     }
 }
 

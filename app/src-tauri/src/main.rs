@@ -154,21 +154,38 @@ fn hide_main(app: &AppHandle) {
     let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 }
 
+/// Quit for real: engine and models are stopped in `RunEvent::Exit`. If
+/// anything in shutdown hangs, force the process out rather than leave it
+/// lingering in the background with no window or tray icon.
+fn quit(app: &AppHandle) {
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_secs(8));
+        std::process::exit(0);
+    });
+    app.exit(0);
+}
+
 fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "Show Cranium", true, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Quit Cranium", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &PredefinedMenuItem::separator(app)?, &quit])?;
+    let quit_item = MenuItem::with_id(app, "quit", "Quit Cranium", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &PredefinedMenuItem::separator(app)?, &quit_item])?;
+    // macOS menu bar icons open their menu on a plain click; elsewhere a left
+    // click restores the window and the menu is on right click.
+    let menu_on_left = cfg!(target_os = "macos");
     TrayIconBuilder::with_id("main")
         .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
         .tooltip("Cranium")
         .menu(&menu)
-        .show_menu_on_left_click(false)
+        .show_menu_on_left_click(menu_on_left)
         .on_menu_event(|app, e| match e.id().as_ref() {
             "show" => show_main(app),
-            "quit" => app.exit(0),
+            "quit" => quit(app),
             _ => {}
         })
-        .on_tray_icon_event(|tray, e| {
+        .on_tray_icon_event(move |tray, e| {
+            if menu_on_left {
+                return;
+            }
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
