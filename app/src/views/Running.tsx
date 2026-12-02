@@ -141,8 +141,9 @@ export default function Running() {
               {m.ctx_reason && <div className="muted small">Context: {m.ctx_reason}</div>}
               {m.vram_full && (
                 <div className="banner warn">
-                  GPU memory is full: other programs started using more VRAM after this model loaded, so part of it may be in system RAM and running very
-                  slowly. Cranium reloads it with a context that fits as soon as it's idle. Closing other GPU-heavy apps also helps.
+                  GPU memory ran short: other programs needed VRAM after this model loaded, so Windows moved part of it into system RAM and it runs very
+                  slowly. Cranium reloads it with a context that fits as soon as it's idle, or restarts it if it stops making progress for a minute. Closing
+                  other GPU-heavy apps also helps.
                 </div>
               )}
               {activity

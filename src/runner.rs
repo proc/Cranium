@@ -64,11 +64,35 @@ pub struct Instance {
     /// Set when the GPU backend failed (e.g. out of memory); the process may
     /// still be running but can't serve requests anymore.
     broken: Arc<std::sync::atomic::AtomicBool>,
+    /// When llama-server last printed anything (it logs progress every few
+    /// seconds while working).
+    last_log: Arc<Mutex<Instant>>,
+    /// Lowest shared (system RAM) and highest dedicated (VRAM) GPU memory
+    /// seen for the process (Windows).
+    shared_min: std::sync::atomic::AtomicU64,
+    dedicated_max: std::sync::atomic::AtomicU64,
+    /// Part of its GPU memory was moved to system RAM: it runs at a crawl
+    /// until it's restarted.
+    spilled: std::sync::atomic::AtomicBool,
+    spilled_at: Mutex<Option<Instant>>,
+    /// Consecutive checks that saw heavy PCIe traffic while it was busy.
+    thrash: std::sync::atomic::AtomicU32,
     /// Stops the process at next launch if Cranium dies without stopping it.
     _tracked: Option<crate::process::Tracked>,
 }
 
 impl Instance {
+    /// Other programs took VRAM it needs: it crawls until it's reloaded.
+    fn mark_spilled(&self, why: &str) {
+        if !self.spilled.swap(true, Ordering::SeqCst) {
+            *self.spilled_at.lock().unwrap() = Some(Instant::now());
+            tracing::warn!(
+                "{}: {why} (other programs need GPU memory); it will be slow until it's reloaded",
+                self.manifest.name
+            );
+        }
+    }
+
     pub fn base_url(&self) -> String {
         format!("http://127.0.0.1:{}", self.port)
     }
@@ -199,6 +223,13 @@ struct GpuState {
 
 /// Free VRAM below this, with our models loaded, counts as a full card.
 const FULL_BELOW: u64 = 256 << 20;
+/// More of a process's GPU memory than this moved out of VRAM: spilled.
+const SPILL_ABOVE: u64 = 192 << 20;
+/// A spilled model that's still busy (or silent) after this long is stuck.
+const STALL: Duration = Duration::from_secs(60);
+/// PCIe traffic (MB/s) that means a busy model's memory is being shuffled in
+/// and out of VRAM; a model that fits moves well under 100 MB/s.
+const THRASH_MBPS: u64 = 2000;
 
 /// What limits model memory, for the UI.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -241,6 +272,7 @@ impl Runner {
         let weak = Arc::downgrade(&r);
         std::thread::spawn(move || {
             let mut last: Option<(Instant, u64)> = None;
+            let mut last_spill = Instant::now();
             loop {
                 let Some(r) = weak.upgrade() else { break };
                 let ours = r.used_memory();
@@ -257,6 +289,10 @@ impl Runner {
                 if due {
                     r.probe_gpu(ours);
                     last = Some((Instant::now(), ours));
+                }
+                if !unified && last_spill.elapsed() >= Duration::from_secs(10) {
+                    r.check_spill();
+                    last_spill = Instant::now();
                 }
                 drop(r);
                 std::thread::sleep(Duration::from_secs(2));
@@ -312,6 +348,55 @@ impl Runner {
             g.ours_at_probe = ours;
         }
         g.probed = true;
+    }
+
+    /// Notice models whose GPU memory Windows moved into system RAM.
+    fn check_spill(&self) {
+        let pids: Vec<(u32, Arc<Instance>)> = self
+            .instances
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|i| i.engine == "llama.cpp")
+            .filter_map(|i| Some((i.pid?, i.clone())))
+            .collect();
+        if pids.is_empty() {
+            return;
+        }
+        // The driver shuffling memory in and out of VRAM doesn't always show in
+        // per-process counters, but it does on the PCIe bus.
+        if pids.iter().any(|(_, i)| !i.is_idle()) {
+            let pcie = crate::gpu::pcie_mbps();
+            for (_, i) in &pids {
+                if !i.is_idle() && pcie.is_some_and(|mbps| mbps > THRASH_MBPS) {
+                    if i.thrash.fetch_add(1, Ordering::SeqCst) + 1 >= 2 {
+                        i.mark_spilled(&format!(
+                            "{} MB/s of PCIe traffic while it works: its memory is being moved in and out of VRAM",
+                            pcie.unwrap_or(0)
+                        ));
+                    }
+                } else {
+                    i.thrash.store(0, Ordering::SeqCst);
+                }
+            }
+        }
+        let Some(mem) = crate::gpu::process_memory() else {
+            return;
+        };
+        for (pid, i) in pids {
+            let Some(&(dedicated, shared)) = mem.get(&pid) else { continue };
+            // Ignore the first seconds of loading, while buffers settle.
+            if i.loaded_at.elapsed() < Duration::from_secs(20) {
+                continue;
+            }
+            let min = i.shared_min.fetch_min(shared, Ordering::SeqCst).min(shared);
+            let max = i.dedicated_max.fetch_max(dedicated, Ordering::SeqCst).max(dedicated);
+            // Moved to system RAM, or evicted from VRAM altogether.
+            let lost = (shared - min).max(max - dedicated);
+            if lost > SPILL_ABOVE {
+                i.mark_spilled(&format!("{} MB of its GPU memory was moved out of VRAM", lost >> 20));
+            }
+        }
     }
 
     fn used_memory(&self) -> u64 {
@@ -566,6 +651,7 @@ impl Runner {
             auto_max: self.cfg.max_auto_ctx,
             allow_q8: self.cfg.flash_attn != "off",
             kv_types: None,
+            parallel: self.cfg.parallel,
             mtp: self.cfg.speculative != "off"
                 && info.and_then(|i| {
                     let a = i.architecture()?.to_string();
@@ -697,6 +783,11 @@ impl Runner {
                     k.clone().unwrap_or_else(|| "f16".into()),
                     v.clone().unwrap_or_else(|| "f16".into()),
                 )),
+            },
+            parallel: if embedding {
+                1
+            } else {
+                m.params.load.parallel.unwrap_or(self.cfg.parallel).max(1)
             },
             mtp: !embedding
                 && self
@@ -1000,6 +1091,7 @@ impl Runner {
 
         let logs = Arc::new(Mutex::new(VecDeque::with_capacity(LOG_LINES)));
         let broken = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let last_log = Arc::new(Mutex::new(Instant::now()));
         for pipe in [
             child
                 .stdout
@@ -1016,6 +1108,7 @@ impl Runner {
             let logs = logs.clone();
             let log_path = log_path.clone();
             let broken = broken.clone();
+            let last_log = last_log.clone();
             tokio::spawn(async move {
                 use tokio::io::AsyncWriteExt;
                 let mut file = tokio::fs::OpenOptions::new()
@@ -1036,6 +1129,7 @@ impl Runner {
                     {
                         broken.store(true, Ordering::SeqCst);
                     }
+                    *last_log.lock().unwrap() = Instant::now();
                     let mut l = logs.lock().unwrap();
                     if l.len() == LOG_LINES {
                         l.pop_front();
@@ -1068,6 +1162,12 @@ impl Runner {
             active: AtomicUsize::new(0),
             logs,
             broken,
+            last_log,
+            shared_min: std::sync::atomic::AtomicU64::new(u64::MAX),
+            dedicated_max: Default::default(),
+            spilled_at: Mutex::new(None),
+            thrash: Default::default(),
+            spilled: Default::default(),
             manifest,
             _tracked: tracked,
         };
@@ -1190,9 +1290,24 @@ impl Runner {
                 i.kill();
                 return false;
             }
+            // Spilled and still crawling (or silent) a minute later, mid-request:
+            // it won't recover on its own, so restart it. Its requests fail;
+            // retries go to a fresh process planned around what's free now.
+            let spilled = i.spilled.load(Ordering::SeqCst);
+            let stuck = i.last_log.lock().unwrap().elapsed() >= STALL
+                || i.spilled_at.lock().unwrap().is_some_and(|t| t.elapsed() >= STALL);
+            if spilled && !i.is_idle() && stuck {
+                tracing::warn!(
+                    "{} is stuck: other programs took GPU memory it needs and it's crawling. Restarting it",
+                    k.name
+                );
+                i.kill();
+                reloaded = true;
+                return false;
+            }
             // VRAM filled up under it: reload (re-planned) on its next request
             // rather than keep running out of system RAM.
-            if full
+            if (full || spilled)
                 && i.engine == "llama.cpp"
                 && i.is_idle()
                 && i.last_used.lock().unwrap().elapsed() >= Duration::from_secs(2)
@@ -1273,7 +1388,7 @@ impl Runner {
         let mut v: Vec<_> = map
             .values()
             .map(|i| RunningModel {
-                vram_full: full && i.engine == "llama.cpp",
+                vram_full: (full || i.spilled.load(Ordering::SeqCst)) && i.engine == "llama.cpp",
                 name: i.manifest.name.clone(),
                 state: "ready",
                 speculative: i.speculative.clone(),

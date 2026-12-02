@@ -40,14 +40,20 @@ pub struct KvShape {
     /// K+V elements per token over MTP (`nextn`) layers, which only get a
     /// KV cache when MTP speculative decoding is on.
     pub mtp_per_token: u64,
+    /// Parallel sequences (slots); sliding layers keep a window for each.
+    pub seqs: u64,
 }
 
 impl KvShape {
     pub fn bytes(&self, ctx: u32, per_elem: f64) -> u64 {
         let ctx = ctx as u64;
         // llama.cpp keeps `window × sequences + ubatch` cells per sliding
-        // layer (unified cache); assume the default 2 sequences and 1024 ubatch.
-        let swa_cells = if self.window > 0 { self.window * 2 + 1024 } else { 1 };
+        // layer (unified cache); assume a 1024 ubatch.
+        let swa_cells = if self.window > 0 {
+            self.window * self.seqs.max(1) + 1024
+        } else {
+            1
+        };
         let elems = self.full_per_token * ctx + self.swa_per_token * ctx.min(swa_cells);
         (elems as f64 * per_elem) as u64
     }
@@ -131,6 +137,7 @@ pub fn kv_shape(info: &GgufInfo) -> Option<KvShape> {
 
     let mut shape = KvShape {
         window,
+        seqs: 2,
         ..Default::default()
     };
     for (i, &h) in kv_heads.iter().enumerate() {
@@ -185,6 +192,8 @@ pub struct Inputs<'a> {
     /// MTP speculative decoding will be on: its draft layers get a KV cache
     /// and compute buffers of their own.
     pub mtp: bool,
+    /// Parallel slots the model will run with.
+    pub parallel: u32,
 }
 
 /// Bytes per element of a llama.cpp KV cache type.
@@ -209,6 +218,7 @@ pub const CACHE_TYPES: &[&str] = &[
 pub fn plan(i: Inputs) -> Plan {
     let model_max = i.model_max.max(MIN_CTX);
     let shape = i.info.and_then(kv_shape).map(|mut s| {
+        s.seqs = i.parallel.max(1) as u64;
         if i.mtp {
             s.full_per_token += s.mtp_per_token;
         }
@@ -429,6 +439,7 @@ mod tests {
             allow_q8: true,
             kv_types: Some(("q8_0".into(), "q8_0".into())),
             mtp: false,
+            parallel: 2,
         };
         let off = plan(base.clone());
         let on = plan(Inputs { mtp: true, ..base });
@@ -456,6 +467,7 @@ mod tests {
             allow_q8: true,
             kv_types: None,
             mtp: false,
+            parallel: 2,
         };
         // Plenty of room: capped by the auto limit.
         let p = plan(Inputs { ..base.clone() });
