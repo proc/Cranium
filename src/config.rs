@@ -50,6 +50,18 @@ pub struct Config {
     pub speculative: String,
     /// Extra flags passed verbatim to every llama-server instance.
     pub extra_args: Vec<String>,
+    /// llama.cpp models keep each slot's processed prompt, so a request that
+    /// starts the same way only processes what's new (`--cache-prompt`).
+    pub cache_prompt: bool,
+    /// llama.cpp models also reuse cached chunks that moved (e.g. after an
+    /// earlier message was dropped or edited) by shifting them, when at least
+    /// this many tokens match (`--cache-reuse`). 0 = off.
+    pub cache_reuse: u32,
+    /// Keep MLX models' KV caches on disk in pages, so a prompt seen before
+    /// (even before a restart) isn't processed again.
+    pub kv_ssd_cache: bool,
+    /// Size limit of that cache in GiB. 0 = automatic (from free disk space).
+    pub kv_ssd_cache_gb: f64,
     /// Hugging Face token for gated repos (also read from HF_TOKEN).
     pub hf_token: Option<String>,
     /// Use GGUF models already downloaded by Ollama (run with llama.cpp, not copied).
@@ -87,6 +99,10 @@ impl Default for Config {
             flash_attn: "auto".into(),
             speculative: default_speculative(),
             extra_args: vec![],
+            cache_prompt: true,
+            cache_reuse: 256,
+            kv_ssd_cache: true,
+            kv_ssd_cache_gb: 0.0,
             hf_token: None,
             import_ollama: true,
             import_lmstudio: true,

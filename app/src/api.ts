@@ -173,6 +173,8 @@ export type LoadSettings = {
   n_cpu_moe?: number;
   load_mode?: string;
   swa_full?: boolean;
+  cache_prompt?: boolean;
+  cache_reuse?: number;
   speculative?: string;
   spec_draft_max?: number;
   batch_size?: number;
@@ -254,6 +256,18 @@ export type RequestContents = {
   reasoning: string;
   tool_calls: unknown[];
   truncated: boolean;
+};
+
+/** The paged KV cache MLX models keep on disk. */
+export type KvCacheInfo = {
+  supported: boolean;
+  enabled: boolean;
+  dir: string;
+  limit_bytes: number;
+  automatic: boolean;
+  bytes: number;
+  pages: number;
+  models: { model: string; bytes: number; pages: number }[];
 };
 
 export type MemoryInfo = {
@@ -351,6 +365,12 @@ export type Config = {
   flash_attn: string;
   speculative?: string;
   extra_args: string[];
+  cache_prompt?: boolean;
+  /** Smallest cached chunk llama.cpp reuses by shifting; 0 = off. */
+  cache_reuse?: number;
+  kv_ssd_cache?: boolean;
+  /** GiB; 0 = automatic. */
+  kv_ssd_cache_gb?: number;
   hf_token: string | null;
   llama_server_resolved?: string | null;
   home?: string;
@@ -455,6 +475,8 @@ export const api = {
   hfModel: (repo: string) => req<HfModel>("GET", `/api/hf/model?repo=${encodeURIComponent(repo)}`),
   config: () => req<Config>("GET", "/api/config"),
   memory: () => req<MemoryInfo>("GET", "/api/memory"),
+  kvCache: () => req<KvCacheInfo>("GET", "/api/kv-cache"),
+  clearKvCache: () => req("DELETE", "/api/kv-cache"),
   saveConfig: (c: Config) => req<{ restart_required: boolean }>("PUT", "/api/config", c),
   sources: () => req<{ imports: ImportSource[]; servers: ServerStatus[] }>("GET", "/api/sources"),
   syncSources: () => req("POST", "/api/sources/sync"),

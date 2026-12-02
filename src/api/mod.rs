@@ -97,6 +97,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/downloads/remove", post(downloads_remove))
         .route("/api/downloads/clear", post(downloads_clear))
         .route("/api/memory", get(memory))
+        .route("/api/kv-cache", get(kv_cache).delete(kv_cache_clear))
         .route("/api/hf/model", get(hf_model))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/sources", get(sources))
@@ -897,6 +898,35 @@ async fn memory(State(s): S) -> ApiResult<Json<Value>> {
     Ok(Json(json!(info)))
 }
 
+/// The paged KV cache on disk (MLX models): usage, limit and whether it's on.
+async fn kv_cache(State(s): S) -> ApiResult<Json<Value>> {
+    let cfg = s.live.read().unwrap().clone();
+    let v = tokio::task::spawn_blocking(move || {
+        let usage = crate::kvcache::usage();
+        json!({
+            "supported": crate::mlx::SUPPORTED,
+            "enabled": cfg.kv_ssd_cache,
+            "dir": crate::kvcache::dir(),
+            "limit_bytes": crate::kvcache::limit_bytes(&cfg),
+            "automatic": cfg.kv_ssd_cache_gb <= 0.0,
+            "bytes": usage.bytes,
+            "pages": usage.pages,
+            "models": usage.models,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::bad(&e.to_string()))?;
+    Ok(Json(v))
+}
+
+async fn kv_cache_clear(State(_): S) -> ApiResult<Json<Value>> {
+    tokio::task::spawn_blocking(crate::kvcache::clear)
+        .await
+        .map_err(|e| ApiError::bad(&e.to_string()))?
+        .map_err(anyhow::Error::from)?;
+    Ok(Json(json!({ "status": "cleared" })))
+}
+
 async fn hf_explore(State(s): S, Query(q): Query<crate::hf::ExploreQ>) -> ApiResult<Json<Value>> {
     let page = s.hub.explore(&q).await?;
     Ok(Json(serde_json::to_value(page).unwrap()))
@@ -1045,6 +1075,10 @@ async fn put_config(State(s): S, Body(mut v): Body<Value>) -> ApiResult<Json<Val
             c.gpu_layers,
             c.parallel,
             c.flash_attn,
+            c.cache_prompt,
+            c.cache_reuse,
+            c.kv_ssd_cache,
+            c.kv_ssd_cache_gb,
             c.extra_args,
             c.hf_token
         ])

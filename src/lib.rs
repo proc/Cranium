@@ -7,6 +7,7 @@ pub mod downloads;
 pub mod gguf;
 pub mod gpu;
 pub mod hf;
+pub mod kvcache;
 pub mod llamacpp;
 pub mod mlx;
 pub mod plan;

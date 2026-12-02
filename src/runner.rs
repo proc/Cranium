@@ -770,6 +770,7 @@ impl Runner {
         let port = free_port()?;
         let mut speculative: Option<String> = None;
         let mlx = manifest.is_mlx();
+        let mut env: Vec<(String, String)> = vec![];
         let (bin, args, ctx, parallel, model_id, engine) = if mlx {
             if key.embedding {
                 bail!(
@@ -832,6 +833,15 @@ impl Runner {
                 args.extend(crate::mlx::sampling_args(manifest.primary()));
             }
             args.extend(manifest.params.extra_args.iter().cloned());
+            // mlx-lm goes through Cranium's launcher, which pages KV caches to disk.
+            let bin = match (!vlm).then(|| crate::kvcache::launch(&self.cfg, &bin)).flatten() {
+                Some(l) => {
+                    args.insert(0, l.script.display().to_string());
+                    env = l.env;
+                    l.python
+                }
+                None => bin,
+            };
             let ctx = manifest.details.context_length.unwrap_or(0) as u32;
             (bin, args, ctx, 1, dir, if vlm { "mlx-vlm" } else { "mlx" })
         } else {
@@ -919,6 +929,21 @@ impl Runner {
                     plan.cache_type.clone(),
                 ]);
             }
+            if !key.embedding {
+                let user: Vec<&str> = self
+                    .cfg
+                    .extra_args
+                    .iter()
+                    .chain(&manifest.params.extra_args)
+                    .map(String::as_str)
+                    .collect();
+                args.extend(crate::llamacpp::prompt_cache_args(
+                    ls.cache_prompt.unwrap_or(self.cfg.cache_prompt),
+                    ls.cache_reuse.unwrap_or(self.cfg.cache_reuse),
+                    |flag| crate::llamacpp::has_flag(&bin, flag),
+                    &user,
+                ));
+            }
             if key.embedding {
                 args.push("--embedding".into());
             } else if let Some(mm) = &manifest.mmproj {
@@ -961,6 +986,7 @@ impl Runner {
         let log_path = log_file(&manifest.name);
         let mut cmd = crate::process::tokio_command(&bin);
         cmd.args(&args)
+            .envs(env)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

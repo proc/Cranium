@@ -1038,6 +1038,36 @@ pub fn setup(runtime: &str) -> Result<()> {
     }
 }
 
+/// `cranium cache [clear]` — the paged KV cache MLX models keep on disk.
+pub fn cache(cfg: &Config, action: Option<&str>) -> Result<()> {
+    use cranium::kvcache;
+    match action {
+        None | Some("show") => {
+            let u = kvcache::usage();
+            println!(
+                "{} in {} pages (limit {}{}){}",
+                human_size(u.bytes),
+                u.pages,
+                human_size(kvcache::limit_bytes(cfg)),
+                if cfg.kv_ssd_cache_gb > 0.0 { "" } else { ", automatic" },
+                if cfg.kv_ssd_cache { "" } else { " — turned off" },
+            );
+            for m in &u.models {
+                println!("  {:>10}  {}", human_size(m.bytes), m.model);
+            }
+            println!("{}", kvcache::dir().display());
+            Ok(())
+        }
+        Some("clear") => {
+            let u = kvcache::usage();
+            kvcache::clear()?;
+            println!("removed {} ({} pages)", human_size(u.bytes), u.pages);
+            Ok(())
+        }
+        Some(other) => bail!("unknown action '{other}' (use: cranium cache [clear])"),
+    }
+}
+
 /// `cranium set MODEL key=value ...` — change a model's saved settings.
 /// Keys: num_ctx, system, any load setting (cache_type_k, ubatch_size, ...)
 /// or any sampling option (temperature, top_p, ...). `key=` clears it.
@@ -1053,6 +1083,8 @@ pub fn set(model: &str, pairs: &[String]) -> Result<()> {
         n_cpu_moe: Some(0),
         load_mode: Some(String::new()),
         swa_full: Some(false),
+        cache_prompt: Some(false),
+        cache_reuse: Some(0),
         speculative: Some(String::new()),
         spec_draft_max: Some(0),
         batch_size: Some(0),

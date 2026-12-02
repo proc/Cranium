@@ -72,6 +72,13 @@ pub struct LoadSettings {
     /// Full-size cache for sliding-window layers (uses more memory).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub swa_full: Option<bool>,
+    /// Keep the processed prompt between requests (--cache-prompt).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_prompt: Option<bool>,
+    /// Smallest chunk to reuse from the prompt cache by shifting it
+    /// (--cache-reuse). 0 = off.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cache_reuse: Option<u32>,
     /// Speculative decoding: `auto`, `mtp`, `ngram` or `off`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub speculative: Option<String>,

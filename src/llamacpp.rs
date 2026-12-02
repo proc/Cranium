@@ -884,6 +884,68 @@ pub fn spec_types(bin: &Path) -> Vec<String> {
     types
 }
 
+/// Does this llama-server accept `flag` (per its `--help`)? Cached per binary.
+pub fn has_flag(bin: &Path, flag: &str) -> bool {
+    static CACHE: std::sync::LazyLock<
+        std::sync::Mutex<HashMap<(PathBuf, Option<std::time::SystemTime>), std::sync::Arc<str>>>,
+    > = std::sync::LazyLock::new(Default::default);
+    let key = (
+        bin.to_path_buf(),
+        std::fs::metadata(bin).and_then(|m| m.modified()).ok(),
+    );
+    let cached = CACHE.lock().unwrap().get(&key).cloned();
+    let help = cached.unwrap_or_else(|| {
+        let text: std::sync::Arc<str> = crate::process::command(bin)
+            .arg("--help")
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+            .into();
+        CACHE.lock().unwrap().insert(key, text.clone());
+        text
+    });
+    help_has_flag(&help, flag)
+}
+
+/// `flag` appears as an option name in `--help` output (not just in prose).
+fn help_has_flag(help: &str, flag: &str) -> bool {
+    help.lines().any(|l| {
+        let l = l.trim_start();
+        l.starts_with('-')
+            && l.split("  ")
+                .next()
+                .unwrap_or("")
+                .split([',', ' '])
+                .any(|w| w == flag)
+    })
+}
+
+/// Flags for llama-server's prompt cache: `--cache-prompt`/`--no-cache-prompt`
+/// and `--cache-reuse N`. `supports` says whether the build has a flag; flags
+/// the user already passes themselves (`user_args`) are left to them.
+pub fn prompt_cache_args(
+    cache_prompt: bool,
+    cache_reuse: u32,
+    supports: impl Fn(&str) -> bool,
+    user_args: &[&str],
+) -> Vec<String> {
+    let user = |names: &[&str]| user_args.iter().any(|a| names.contains(a));
+    let mut out = vec![];
+    let user_prompt = user(&["--cache-prompt", "--no-cache-prompt"]);
+    if !user_prompt {
+        let flag = if cache_prompt { "--cache-prompt" } else { "--no-cache-prompt" };
+        if supports(flag) {
+            out.push(flag.to_string());
+        }
+    }
+    // Reuse works on the prompt cache, so it's pointless (and rejected) without it.
+    let cache_on = cache_prompt && !user_args.contains(&"--no-cache-prompt");
+    if cache_on && cache_reuse > 0 && !user(&["--cache-reuse"]) && supports("--cache-reuse") {
+        out.extend(["--cache-reuse".to_string(), cache_reuse.to_string()]);
+    }
+    out
+}
+
 fn parse_spec_types(help: &str) -> Vec<String> {
     help.lines()
         .find_map(|l| l.trim_start().strip_prefix("--spec-type "))
@@ -908,5 +970,30 @@ mod spec_tests {
         assert!(t.contains(&"draft-mtp".to_string()));
         assert!(t.contains(&"ngram-mod".to_string()));
         assert!(super::parse_spec_types("--port N").is_empty());
+
+        let help = "--cache-prompt, --no-cache-prompt       whether to enable prompt caching (default: enabled)\n\
+                    --cache-reuse N                         min chunk size, requires --fake-flag\n\
+                    -cram, --cache-ram N|auto               set the maximum cache size\n";
+        for f in ["--cache-prompt", "--no-cache-prompt", "--cache-reuse", "-cram", "--cache-ram"] {
+            assert!(super::help_has_flag(help, f), "{f}");
+        }
+        assert!(!super::help_has_flag(help, "--fake-flag"));
+        assert!(!super::help_has_flag(help, "--cache"));
+
+        let all = |_: &str| true;
+        let args = super::prompt_cache_args;
+        assert_eq!(args(true, 256, all, &[]), ["--cache-prompt", "--cache-reuse", "256"]);
+        assert_eq!(args(true, 0, all, &[]), ["--cache-prompt"]);
+        assert_eq!(args(false, 256, all, &[]), ["--no-cache-prompt"]);
+        // The user's own flags win.
+        assert_eq!(args(true, 256, all, &["--cache-reuse", "64"]), ["--cache-prompt"]);
+        assert!(args(true, 256, all, &["--no-cache-prompt"]).is_empty());
+        assert_eq!(args(false, 256, all, &["--cache-prompt"]), Vec::<String>::new());
+        // Old builds without the flags.
+        assert_eq!(
+            super::prompt_cache_args(true, 256, |f| f == "--cache-reuse", &[]),
+            ["--cache-reuse", "256"]
+        );
+        assert!(super::prompt_cache_args(true, 256, |_| false, &[]).is_empty());
     }
 }

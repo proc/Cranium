@@ -5,6 +5,7 @@ import { CheckCircle2, FolderOpen } from "lucide-react";
 import { Config, EngineInfo, api, fmtBytes, reveal, memoryLabel } from "../api";
 import Sources from "../components/Sources";
 import RemoteAccess from "../components/RemoteAccess";
+import KvCache from "../components/KvCache";
 
 export default function Settings({ engine }: { engine: EngineInfo }) {
   const [cfg, setCfg] = useState<Config | null>(null);
@@ -127,6 +128,30 @@ export default function Settings({ engine }: { engine: EngineInfo }) {
             </select>
           </label>
           <label className="field">
+            <span>Prompt cache</span>
+            <select value={(cfg.cache_prompt ?? true) ? "on" : "off"} onChange={(e) => up({ cache_prompt: e.target.value === "on" })}>
+              <option value="on">On — only process what's new in a prompt</option>
+              <option value="off">Off — process every prompt from the start</option>
+            </select>
+          </label>
+          {(cfg.cache_prompt ?? true) && (
+            <label className="field">
+              <span>Prompt cache reuse</span>
+              <select value={cfg.cache_reuse ?? 256} onChange={(e) => up({ cache_reuse: Number(e.target.value) })}>
+                <option value={0}>Off — reuse the matching beginning only</option>
+                {[64, 128, 256, 512, 1024]
+                  .concat([64, 128, 256, 512, 1024].includes(cfg.cache_reuse ?? 256) || !cfg.cache_reuse ? [] : [cfg.cache_reuse])
+                  .sort((a, b) => a - b)
+                  .map((n) => (
+                    <option key={n} value={n}>
+                      Chunks of {n}+ tokens
+                    </option>
+                  ))}
+              </select>
+              <small className="muted">Also reuses cached text that moved, such as after an early message is dropped or edited (llama.cpp models).</small>
+            </label>
+          )}
+          <label className="field">
             <span>Max loaded models</span>
             <input type="number" min={1} value={cfg.max_loaded_models} onChange={(e) => up({ max_loaded_models: Number(e.target.value) })} />
           </label>
@@ -158,6 +183,8 @@ export default function Settings({ engine }: { engine: EngineInfo }) {
           </p>
         ) : null}
       </section>
+
+      {cfg.mlx?.supported && <KvCache cfg={cfg} up={up} />}
 
       <section className="settings-section">
         <h3>Hugging Face</h3>

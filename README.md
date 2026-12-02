@@ -13,6 +13,17 @@ A fast, single-binary frontend for [llama.cpp](https://github.com/ggml-org/llama
 
 You don't have to pick a context size. For each model Cranium computes the KV-cache cost per token from its architecture, counting grouped-query attention, hybrid linear-attention layers and sliding-window layers correctly. It then gives the model the largest window that fits half of the memory left after its weights, rounded to a power of two and capped at the model's maximum (and at the *automatic context limit*, 128k by default). If that would be small, it switches to an 8-bit KV cache, which roughly doubles the window. Requests share one KV pool, so a single conversation can use the whole window. Eviction accounts for weights plus KV cache, and GPU layer placement is left to llama.cpp's `--fit`. Fixed sizes are still available per model, per request (`num_ctx`), or globally in Settings.
 
+## KV cache on disk (MLX models)
+
+Processing a long prompt is the slow part of a request, and the result (the KV cache) normally lives only in RAM: it's gone when the model unloads, when Cranium restarts, or when enough other conversations have come by. For MLX models Cranium also keeps it on disk, the way oMLX does:
+
+- **Paged.** A cache is cut into 256-token pages. Each page is named by a hash of its tokens chained onto the page before it, so conversations that begin the same way (system prompt, tools, earlier turns) share those pages, and a conversation that branches only writes what comes after the fork.
+- **Automatic.** New pages are written in the background after every request. When a prompt arrives and RAM has less of it than the disk does, the pages are read back and only the rest is processed. A 23,000-token prompt that took a minute cold is restored in about a fifth of a second after a reload (35B model, M-series Mac).
+- **Hybrid models too.** Models with recurrent or sliding-window layers beside the ordinary attention ones (Qwen3.5 and later) can't be paged per token for those layers, so each cached point of a conversation also gets a checkpoint of that state. These resume from the last checkpoint rather than from any page, and a checkpoint costs tens of megabytes; a conversation keeps only its newest ones.
+- **Bounded.** The folder (`~/.cranium/kv-cache`) has a size limit, by default a fifth of the free disk space (2–32 GB); the least recently used pages go first. Change it, turn the cache off or empty it in **Settings → KV cache on disk**, or with `cranium cache` / `cranium cache clear`.
+
+Pages are tied to the exact model files, so replacing a model never reuses stale pages. It applies to models running on mlx-lm; mlx-vlm and llama.cpp models use their engines' own in-memory caches, and models whose cache has no per-token layers, or that run with KV cache bits set, stay in RAM only.
+
 ## Remote access (serving the API to the internet)
 
 **Settings → Remote access** turns on a separate public listener. It only serves inference (`/v1/chat/completions`, `/v1/completions`, `/v1/embeddings`, `/v1/models`, `/api/chat`, `/api/generate`, `/api/embed`, `/api/tags`, `/api/show`). Model management, settings, logs, stats and runtime installs are never reachable from it. Every request needs an API key (`Authorization: Bearer crn_…`, or `x-api-key`). Keys are shown once and stored only as SHA-256 hashes, can be revoked instantly, and are rate-limited per key (requests per minute and concurrent requests). Statistics show which key made each request. The local API on 11435 is unchanged and stays loopback-only.
@@ -30,6 +41,7 @@ Ways to make it reachable:
 
 Each model has a **Settings** tab (Models → a model → Settings) with everything that affects how it loads and runs. Empty fields mean "automatic" or "use the global setting", and the panel shows the resulting context and memory live as you edit.
 
+- **Prompt cache (llama.cpp):** on by default, so a prompt that starts like the previous one only processes what's new. *Prompt cache reuse* (256 tokens by default) also reuses cached chunks that moved, e.g. after an early message was dropped or edited. Set both globally in Settings → Performance or per model (`cranium set MODEL cache_reuse=512 cache_prompt=false`); your own `--cache-reuse` / `--no-cache-prompt` in the extra flags win.
 - **Memory & context:** context window, KV cache type for keys and values (`f16`, `bf16`, `q8_0`, `q5_1`, `q5_0`, `q4_1`, `q4_0`, `iq4_nl`, `f32`), flash attention, GPU layers, MoE experts kept on the CPU, load mode (mmap/mlock)
 - **Performance:** batch and micro-batch size, threads for generation and for prompt processing, parallel slots, unload-when-idle time
 - **Sampling defaults:** temperature, top-p/k, min-p, repeat and presence penalties, max tokens, seed

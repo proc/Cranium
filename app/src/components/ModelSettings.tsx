@@ -64,7 +64,7 @@ const SECTIONS: { id: SectionId; label: string; icon: React.ComponentType<{ size
 /** Which saved keys belong to which section (for the "customised" counts). */
 const SECTION_KEYS: Record<SectionId, string[]> = {
   memory: ["num_ctx", "load.cache_type_k", "load.cache_type_v", "load.flash_attn", "load.gpu_layers", "load.n_cpu_moe", "load.mlx_kv_bits"],
-  speed: ["load.speculative", "load.spec_draft_max", "load.parallel", "load.batch_size", "load.ubatch_size", "load.mlx_prefill_step", "load.mlx_max_tokens"],
+  speed: ["load.speculative", "load.spec_draft_max", "load.parallel", "load.batch_size", "load.ubatch_size", "load.cache_prompt", "load.cache_reuse", "load.mlx_prefill_step", "load.mlx_max_tokens"],
   sampling: ["options.*"],
   system: ["system"],
   lifecycle: ["load.keep_alive_secs"],
@@ -471,6 +471,37 @@ export default function ModelSettings({
                     </label>
                   </div>
                 </Row>
+                <Row
+                  label="Prompt cache"
+                  hint="Keeps the processed prompt between requests, so a prompt that starts the same way only processes what's new."
+                  keywords="cache_prompt prompt cache kv reuse"
+                  changed={ch("load.cache_prompt")}
+                  onReset={() => rs("load.cache_prompt")}
+                >
+                  <Switch on={p.load.cache_prompt ?? g?.cache_prompt ?? true} onChange={(v) => setLoad({ cache_prompt: v })} />
+                </Row>
+                {(p.load.cache_prompt ?? g?.cache_prompt ?? true) && (
+                  <Row
+                    label="Prompt cache reuse"
+                    hint="Also reuses cached text that moved (an early message dropped or edited), when at least this many tokens match. Models that can't shift their cache ignore it."
+                    keywords="cache_reuse kv shifting chunk"
+                    changed={ch("load.cache_reuse")}
+                    onReset={() => rs("load.cache_reuse")}
+                  >
+                    <select value={p.load.cache_reuse ?? ""} onChange={(e) => setLoad({ cache_reuse: e.target.value === "" ? undefined : Number(e.target.value) })}>
+                      <option value="">Global setting ({(g?.cache_reuse ?? 256) > 0 ? `${g?.cache_reuse ?? 256} tokens` : "off"})</option>
+                      <option value={0}>Off</option>
+                      {[64, 128, 256, 512, 1024]
+                        .concat(p.load.cache_reuse && ![64, 128, 256, 512, 1024].includes(p.load.cache_reuse) ? [p.load.cache_reuse] : [])
+                        .sort((a, b) => a - b)
+                        .map((n) => (
+                          <option key={n} value={n}>
+                            {n} tokens
+                          </option>
+                        ))}
+                    </select>
+                  </Row>
+                )}
               </>
             ) : (
               <>
