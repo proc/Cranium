@@ -47,6 +47,8 @@ export type Model = {
     vision?: boolean;
     tools?: boolean;
     context_length?: number | null;
+    /** A server model Cranium can load/unload (oMLX, Ollama). */
+    manages_memory?: boolean;
   };
 };
 
@@ -106,6 +108,8 @@ export type Running = {
   active_requests: number;
   uptime_secs: number;
   expires_in_secs: number | null;
+  /** Set for models a connected server (oMLX, Ollama) has loaded; engine is "server". */
+  server_name?: string;
 };
 
 export type PublicCfg = {
@@ -313,7 +317,7 @@ export type Config = {
   system_memory?: number;
   memory?: MemoryInfo;
   install_hint?: string;
-  mlx?: { supported: boolean; server: string | null; version: string | null };
+  mlx?: { supported: boolean; server: string | null; version: string | null; vlm_version?: string | null };
   import_ollama: boolean;
   import_lmstudio: boolean;
   import_omlx: boolean;

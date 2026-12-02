@@ -469,9 +469,18 @@ impl Hub {
             self.download(repo, rev, f, &dest_dir, &mut on).await?;
         }
         on(Progress::status("verifying model"));
-        let info = crate::sources::mlx_info(&dest_dir).ok_or_else(|| {
+        let mut info = crate::sources::mlx_info(&dest_dir).ok_or_else(|| {
             anyhow!("{repo} doesn't look like an MLX model (config.json or weights missing)")
         })?;
+        if let Ok(cfg) = crate::config::Config::load() {
+            info.details.vision = crate::mlx::takes_images(
+                &cfg,
+                info.details.vision,
+                info.details.architecture.as_deref(),
+            );
+        } else {
+            info.details.vision = false;
+        }
         let name = if rev == "main" {
             repo.to_string()
         } else {

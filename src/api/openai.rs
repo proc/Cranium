@@ -100,6 +100,23 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
     };
     let embedding = path.ends_with("/embeddings");
     let ctx = v.get("num_ctx").and_then(Value::as_u64).map(|n| n as u32);
+    let images = v
+        .get("messages")
+        .or(v.get("input"))
+        .and_then(Value::as_array)
+        .is_some_and(|m| super::has_images(m));
+    let responses = path.ends_with("/responses");
+    // mlx-lm has no /v1/responses: say so before spending a load on it.
+    if responses
+        && let Ok(m) = s.runner.store().resolve(&model)
+        && m.is_mlx()
+        && crate::mlx::runtime_for(s.runner.config(), m.details.architecture.as_deref())
+            == Some(crate::mlx::Runtime::Lm)
+        && !s.runner.image_switch(&m, images)
+        && !s.app_fallback.lock().unwrap().contains(&m.name)
+    {
+        return Err(mlx_lm_no_responses(&m.name));
+    }
     let target = s
         .target(
             &model,
@@ -107,6 +124,7 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
                 embedding,
                 num_ctx: ctx,
                 keep_alive: None,
+                images,
             },
         )
         .await?;
@@ -150,6 +168,12 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
         obj.insert("return_progress".into(), json!(true));
     }
 
+    if responses && target.lease().is_some_and(|l| l.engine == "mlx") {
+        return Err(mlx_lm_no_responses(target.name()));
+    }
+    if responses || path.ends_with("/chat/completions") || path.ends_with("/completions") {
+        target.add_sampling_defaults(&mut v);
+    }
     let rel = path.strip_prefix("/v1").unwrap_or(&path);
     let upstream = target
         .post(&s.http, rel)
@@ -205,6 +229,11 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
                             line = format!("data: {ev}\n").into_bytes();
                         }
                     }
+                    // mlx-vlm's Responses API prompt progress.
+                    if ev["type"] == "response.prompt_progress" {
+                        let n = |k: &str| ev[k].as_u64().unwrap_or(0);
+                        track.progress(n("processed_tokens"), n("total_tokens"));
+                    }
                     if carries_token(&ev) {
                         track.chunk();
                     }
@@ -234,6 +263,12 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
 
 /// Does this stream event carry generated output (text, reasoning or a tool call)?
 fn carries_token(ev: &Value) -> bool {
+    // Responses API: `response.output_text.delta`, `response.reasoning_text.delta`, ...
+    if let Some(t) = ev["type"].as_str() {
+        return t.starts_with("response.")
+            && t.ends_with(".delta")
+            && ev["delta"].as_str().is_some_and(|d| !d.is_empty());
+    }
     let Some(c) = ev["choices"].get(0) else {
         return false;
     };
@@ -270,7 +305,14 @@ fn last_object(text: &str, key: &str) -> Option<Value> {
     None
 }
 
+/// A `usage` count under its Chat Completions name or its Responses API name.
+fn usage_n(u: &Value, chat: &str, responses: &str) -> Option<u64> {
+    u[chat].as_u64().or_else(|| u[responses].as_u64())
+}
+
 /// Token counts from llama.cpp `timings` or OpenAI `usage`, whichever is present.
+/// `usage` is `prompt_tokens`/`completion_tokens` (Chat Completions) or
+/// `input_tokens`/`output_tokens` (Responses API).
 fn usage_from(text: &str) -> stats::Done {
     let usage = last_object(text, "usage");
     if let Some(t) = last_object(text, "timings") {
@@ -278,7 +320,7 @@ fn usage_from(text: &str) -> stats::Done {
             // usage has the full prompt size; timings only the uncached part.
             prompt_tokens: usage
                 .as_ref()
-                .and_then(|u| u["prompt_tokens"].as_u64())
+                .and_then(|u| usage_n(u, "prompt_tokens", "input_tokens"))
                 // llama.cpp: cached + newly processed prompt tokens.
                 .unwrap_or_else(|| {
                     t["cache_n"].as_u64().unwrap_or(0) + t["prompt_n"].as_u64().unwrap_or(0)
@@ -289,8 +331,8 @@ fn usage_from(text: &str) -> stats::Done {
     }
     match usage {
         Some(u) => stats::Done {
-            prompt_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
-            gen_tokens: u["completion_tokens"].as_u64().unwrap_or(0),
+            prompt_tokens: usage_n(&u, "prompt_tokens", "input_tokens").unwrap_or(0),
+            gen_tokens: usage_n(&u, "completion_tokens", "output_tokens").unwrap_or(0),
             gen_ms: None,
         },
         None => stats::Done::default(),
@@ -312,6 +354,18 @@ mod tests {
         assert!(carries_token(
             &serde_json::json!({"choices":[{"text":"x"}]})
         ));
+        assert!(carries_token(
+            &serde_json::json!({"type":"response.output_text.delta","delta":"Hi"})
+        ));
+        assert!(carries_token(
+            &serde_json::json!({"type":"response.reasoning_text.delta","delta":"The"})
+        ));
+        assert!(!carries_token(
+            &serde_json::json!({"type":"response.generation_progress","output_tokens":3})
+        ));
+        assert!(!carries_token(
+            &serde_json::json!({"type":"response.output_text.done","text":"Hi"})
+        ));
     }
 
     #[test]
@@ -324,9 +378,22 @@ mod tests {
         );
         let plain = r#"{"usage":{"prompt_tokens":4,"completion_tokens":9}}"#;
         assert_eq!(usage_from(plain).gen_tokens, 9);
+        // Responses API usage, with and without timings.
+        let resp = r#"{"object":"response","usage":{"input_tokens":35,"output_tokens":4,"total_tokens":39}}"#;
+        let d = usage_from(resp);
+        assert_eq!((d.prompt_tokens, d.gen_tokens), (35, 4));
+        let sse = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":35,\"output_tokens\":7},\"timings\":{\"cache_n\":34,\"prompt_n\":1,\"predicted_n\":7,\"predicted_ms\":35.0}}}\n\n";
+        let d = usage_from(sse);
+        assert_eq!((d.prompt_tokens, d.gen_tokens, d.gen_ms), (35, 7, Some(35.0)));
         // Without usage, cached + new prompt tokens from timings.
         let cached =
             r#"{"timings":{"cache_n":15,"prompt_n":1,"predicted_n":5,"predicted_ms":21.7}}"#;
         assert_eq!(usage_from(cached).prompt_tokens, 16);
     }
+}
+
+fn mlx_lm_no_responses(name: &str) -> ApiError {
+    ApiError::bad(format!(
+        "{name} runs on mlx-lm, which has no /v1/responses endpoint. Use /v1/chat/completions instead"
+    ))
 }

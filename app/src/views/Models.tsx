@@ -148,7 +148,20 @@ export default function Models({ go }: { go: (v: View) => void }) {
                         <Settings size={15} />
                       </button>
                     )}
-                    {!m.cranium?.remote_id &&
+                    {!isEmbedding(m) && (
+                      <button
+                        className="btn sm"
+                        title="Start a new chat with this model"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          newChat(m.name);
+                          go("chat");
+                        }}
+                      >
+                        <MessageSquare size={13} /> Chat
+                      </button>
+                    )}
+                    {(!m.cranium?.remote_id || m.cranium.manages_memory) &&
                       (() => {
                         const busy = !!pending[m.name] || running[m.name] === "loading";
                         const loaded = running[m.name] === "ready";
@@ -238,6 +251,7 @@ function ModelPanel({ model, onClose, onSettings, go }: { model?: Model; onClose
 
   if (!model) return null;
   const src = sourceOf(model);
+  const managed = !!model.cranium?.manages_memory;
   const imported = src.key === "ollama" || src.key === "lmstudio" || src.key === "omlx";
   const mlx = model.details.format === "mlx";
 
@@ -258,6 +272,8 @@ function ModelPanel({ model, onClose, onSettings, go }: { model?: Model; onClose
     setBusy("unload");
     try {
       await api.unload(model.name);
+    } catch (e: any) {
+      setError(e.message);
     } finally {
       await refreshLoaded();
       setBusy(null);
@@ -348,7 +364,7 @@ function ModelPanel({ model, onClose, onSettings, go }: { model?: Model; onClose
             )}
             <dt>Size</dt>
             <dd>{model.size ? fmtBytes(model.size) : "–"}</dd>
-            {!src.remote && loaded !== null && (
+            {(!src.remote || managed) && loaded !== null && (
               <>
                 <dt>Status</dt>
                 <dd className="row gap4">
@@ -363,7 +379,7 @@ function ModelPanel({ model, onClose, onSettings, go }: { model?: Model; onClose
             {src.remote ? (
               <>
                 <dt>Runs in</dt>
-                <dd>{src.label} (started automatically when needed)</dd>
+                <dd>{src.label} (started automatically when needed{managed ? "" : "; it loads and unloads models itself"})</dd>
                 <dt>Server model id</dt>
                 <dd className="mono small">{model.cranium?.remote_id}</dd>
               </>
@@ -400,7 +416,7 @@ function ModelPanel({ model, onClose, onSettings, go }: { model?: Model; onClose
                 <MessageSquare size={14} /> Chat
               </button>
             )}
-            {src.remote ? (
+            {src.remote && !managed ? (
               <button className="btn sm" onClick={() => api.load(model.name).catch((e) => setError(e.message))}>
                 <Play size={14} /> Start server
               </button>

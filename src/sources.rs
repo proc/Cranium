@@ -199,7 +199,14 @@ pub fn sync(store: &Store, cfg: &Config) -> Result<SyncReport> {
         }
         let (details, size) = if f.format == "mlx" {
             match mlx_info(&f.files[0]) {
-                Some(i) => (i.details, i.size),
+                Some(mut i) => {
+                    i.details.vision = crate::mlx::takes_images(
+                        cfg,
+                        i.details.vision,
+                        i.details.architecture.as_deref(),
+                    );
+                    (i.details, i.size)
+                }
                 None => continue,
             }
         } else {
@@ -243,7 +250,24 @@ pub fn sync(store: &Store, cfg: &Config) -> Result<SyncReport> {
         }
         report.added.push(m.name);
     }
+    refresh_mlx_vision(store, cfg);
     Ok(report)
+}
+
+/// Image input for MLX models follows the runtime (mlx-vlm yes, mlx-lm no), which can
+/// change after a model was added, e.g. when mlx-vlm gets installed.
+fn refresh_mlx_vision(store: &Store, cfg: &Config) {
+    for mut m in store.list().unwrap_or_default() {
+        if !m.is_mlx() {
+            continue;
+        }
+        let tower = m.files.first().is_some_and(|d| crate::mlx::has_vision_tower(d));
+        let v = crate::mlx::takes_images(cfg, tower, m.details.architecture.as_deref());
+        if v != m.details.vision {
+            m.details.vision = v;
+            let _ = store.save(&m);
+        }
+    }
 }
 
 // ---------- Ollama ----------
@@ -440,7 +464,7 @@ fn mlx_found(app: &str, root: &Path, dir: &Path, cfg: &Config) -> Option<Found> 
     }
     let info = mlx_info(dir).filter(|i| i.chat)?;
     if let Some(arch) = &info.details.architecture
-        && crate::mlx::supports(cfg, arch) == Some(false)
+        && crate::mlx::any_supports(cfg, arch) == Some(false)
     {
         return None; // e.g. a brand-new architecture: the app's own server handles it
     }
@@ -593,8 +617,9 @@ pub fn mlx_info(dir: &Path) -> Option<MlxInfo> {
         quantization,
         context_length: hf_context_length(text),
         embedding: false,
-        // mlx-lm is text-only, so don't offer image input even if the checkpoint has a vision tower.
-        vision: false,
+        // The checkpoint has a vision tower. Whether images work depends on the runtime:
+        // callers gate this with `mlx::takes_images` (mlx-lm is text-only).
+        vision: cfg["vision_config"].is_object(),
     };
     Some(MlxInfo {
         details,

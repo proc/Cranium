@@ -62,6 +62,7 @@ pub fn openai_routes() -> Router<Arc<AppState>> {
         .route("/v1/models/{*id}", get(openai::model))
         .route("/v1/chat/completions", post(openai::proxy))
         .route("/v1/completions", post(openai::proxy))
+        .route("/v1/responses", post(openai::proxy))
         .route("/v1/embeddings", post(openai::proxy))
         .route("/v1/rerank", post(openai::proxy))
 }
@@ -390,6 +391,7 @@ pub fn remote_tag_json(r: &crate::remote::RemoteModel) -> Value {
             "vision": r.vision,
             "tools": r.tools,
             "context_length": r.context_length,
+            "manages_memory": r.manages_memory,
         }
     })
 }
@@ -441,13 +443,56 @@ async fn ps(State(s): S) -> ApiResult<Json<Value>> {
             v
         })
         .collect();
+    let mut models = models;
+    models.extend(remote_running(&s).await);
     Ok(Json(json!({ "models": models })))
+}
+
+/// Models that connected servers (oMLX, Ollama) have in memory, shaped like ours.
+async fn remote_running(s: &AppState) -> Vec<Value> {
+    let servers = s.servers();
+    let futs = servers
+        .configs()
+        .iter()
+        .filter(|c| c.enabled && crate::remote::Servers::manages_memory(c))
+        .map(|c| {
+            let servers = servers.clone();
+            async move { (c.clone(), servers.loaded(c).await) }
+        });
+    let mut out = vec![];
+    for (c, list) in futures::future::join_all(futs).await {
+        for l in list {
+            let name = format!("@{}/{}", c.id, l.id);
+            out.push(json!({
+                "name": name,
+                "model": name,
+                "state": if l.loading { "loading" } else { "ready" },
+                "engine": "server",
+                "server_name": c.name,
+                "size": l.size.unwrap_or(0),
+                "size_vram": l.size.unwrap_or(0),
+                "context_length": 0,
+                "parallel": 0,
+                "embedding": false,
+                "pid": null,
+                "port": 0,
+                "active_requests": 0,
+                "uptime_secs": 0,
+                "expires_in_secs": null,
+                "expires_at": "forever",
+                "digest": "",
+            }));
+        }
+    }
+    out
 }
 
 pub async fn show(State(s): S, Body(req): Body<NameReq>) -> ApiResult<Json<Value>> {
     let name = req.get()?;
     if crate::remote::is_remote(name) {
-        let all = s.remote_models().await;
+        // Include server copies hidden from the list because Cranium runs the
+        // same files itself: older chats may still name them.
+        let all = s.servers().all_models().await;
         let r = all
             .iter()
             .find(|r| r.name == name)
@@ -662,7 +707,12 @@ async fn create(State(s): S, Body(req): Body<CreateReq>) -> ApiResult<Json<Value
 }
 
 async fn unload(State(s): S, Body(req): Body<NameReq>) -> ApiResult<Json<Value>> {
-    let was = s.runner.unload(req.get()?);
+    let name = req.get()?;
+    if crate::remote::is_remote(name) {
+        let was = s.unload_remote(name).await?;
+        return Ok(Json(json!({ "unloaded": was })));
+    }
+    let was = s.runner.unload(name);
     Ok(Json(json!({ "unloaded": was })))
 }
 
@@ -727,7 +777,7 @@ async fn variants(State(s): S, Query(q): Query<VariantsQ>) -> ApiResult<Json<Val
         let arch = s.hub.model_type(&repo, "main").await;
         let runs = arch
             .as_deref()
-            .and_then(|a| crate::mlx::supports(s.runner.config(), a));
+            .and_then(|a| crate::mlx::any_supports(s.runner.config(), a));
         (arch, runs)
     } else {
         (None, None)
@@ -874,6 +924,7 @@ async fn get_config(State(s): S) -> ApiResult<Json<Value>> {
         "supported": crate::mlx::SUPPORTED,
         "server": mlx_bin,
         "version": mlx_bin.as_deref().and_then(crate::mlx::version),
+        "vlm_version": crate::mlx::vlm_server_bin(&live).as_deref().and_then(crate::mlx::vlm_version),
     });
     v["system_memory"] = json!(s.runner.memory_info().system);
     v["memory"] = json!(s.runner.memory_info());
@@ -1036,8 +1087,11 @@ async fn install_mlx(State(s): S) -> ApiResult {
             let _ = tx2.send(json!({ "status": l }));
         }) {
             Ok(bin) => {
-                // Models that fell back to LM Studio can now run directly again.
+                // Models that fell back to LM Studio / oMLX can now run directly again,
+                // and models only mlx-vlm can run get imported.
                 st.app_fallback.lock().unwrap().clear();
+                let cfg = st.live.read().unwrap().clone();
+                let _ = crate::sources::sync(&st.runner.store(), &cfg);
                 let _ = tx.send(json!({ "status": "success", "server": bin, "done": true }));
             }
             Err(e) => {
@@ -1378,4 +1432,37 @@ async fn llama_remove(
 ) -> ApiResult<Json<Value>> {
     crate::llamacpp::remove(&id).map_err(|e| ApiError::bad(format!("{e:#}")))?;
     Ok(Json(json!({ "status": "removed" })))
+}
+
+/// Does any message carry an image (Ollama `images`, or OpenAI image content parts)?
+pub(crate) fn has_images(messages: &[Value]) -> bool {
+    messages.iter().any(|m| {
+        m["images"].as_array().is_some_and(|a| !a.is_empty())
+            || m["content"].as_array().is_some_and(|parts| {
+                parts.iter().any(|p| {
+                    matches!(
+                        p["type"].as_str(),
+                        Some("image_url" | "input_image" | "image")
+                    )
+                })
+            })
+    })
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::has_images;
+    use serde_json::json;
+
+    #[test]
+    fn detects_ollama_and_openai_images() {
+        assert!(!has_images(&[json!({"role": "user", "content": "hi"})]));
+        assert!(!has_images(&[json!({"role": "user", "content": "hi", "images": []})]));
+        assert!(has_images(&[json!({"role": "user", "content": "x", "images": ["iVBOR"]})]));
+        assert!(has_images(&[json!({"role": "user", "content": [
+            {"type": "text", "text": "x"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA"}}
+        ]})]));
+        assert!(!has_images(&[json!({"role": "user", "content": [{"type": "text", "text": "x"}]})]));
+    }
 }

@@ -28,6 +28,8 @@ pub struct LoadOpts {
     /// `None` = use default; `Some(None)` = forever; `Some(Some(d))` = d.
     pub keep_alive: Option<Option<Duration>>,
     pub embedding: bool,
+    /// The request carries images: an MLX model switches to mlx-vlm if it can see.
+    pub images: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash, Debug)]
@@ -158,6 +160,8 @@ pub struct Runner {
     loading: Mutex<HashMap<String, (Instant, u64)>>,
     /// Out-of-memory crashes per model; each halves its automatic context.
     oom: Mutex<HashMap<String, u32>>,
+    /// MLX models mlx-vlm couldn't load when a chat brought images; they stay on mlx-lm.
+    no_vlm: Mutex<std::collections::HashSet<String>>,
     cfg: Config,
     store: Store,
     instances: Mutex<HashMap<Key, Arc<Instance>>>,
@@ -199,6 +203,7 @@ impl Runner {
         let r = Arc::new(Self {
             loading: Mutex::new(HashMap::new()),
             oom: Mutex::new(HashMap::new()),
+            no_vlm: Mutex::new(Default::default()),
             cfg,
             store,
             instances: Mutex::new(HashMap::new()),
@@ -319,8 +324,39 @@ impl Runner {
     }
 
     /// Get a running instance for `name`, loading it if necessary.
+    /// Would this request move the model from mlx-lm to mlx-vlm (it has images and the
+    /// model can see, but mlx-lm normally runs it)?
+    pub fn image_switch(&self, m: &Manifest, images: bool) -> bool {
+        images
+            && m.is_mlx()
+            && crate::mlx::runtime_for(&self.cfg, m.details.architecture.as_deref())
+                == Some(crate::mlx::Runtime::Lm)
+            && crate::mlx::runtime_for_request(
+                &self.cfg,
+                m.primary(),
+                m.details.architecture.as_deref(),
+                true,
+            ) == Some(crate::mlx::Runtime::Vlm)
+    }
+
+    /// mlx-vlm already failed to load this model for an image chat.
+    pub fn vlm_failed(&self, name: &str) -> bool {
+        self.no_vlm.lock().unwrap().contains(name)
+    }
+
+    /// Run this request on mlx-vlm instead of mlx-lm.
+    fn wants_vlm(&self, m: &Manifest, images: bool) -> bool {
+        self.image_switch(m, images) && !self.vlm_failed(&m.name)
+    }
+
     pub async fn acquire(&self, name: &str, opts: LoadOpts) -> Result<Lease> {
         let manifest = self.store.resolve(name)?;
+        if self.image_switch(&manifest, opts.images) && self.vlm_failed(&manifest.name) {
+            bail!(
+                "{} can't read images here: mlx-vlm couldn't load its files, and mlx-lm is text-only. Send the message without the image",
+                manifest.name
+            );
+        }
         let embedding = opts.embedding || manifest.details.embedding;
         let key = Key {
             name: manifest.name.clone(),
@@ -339,6 +375,7 @@ impl Runner {
             tracing::info!("reloading {} (context or model changed)", key.name);
             old.kill();
         }
+        let manifest_for_switch = manifest.clone();
         let plan = self.plan_for(&manifest, &opts, embedding);
         let need = plan.as_ref().map_or(manifest.size, |p| p.total_bytes());
         self.make_room(&manifest, need);
@@ -368,6 +405,9 @@ impl Runner {
             spawned = self.spawn(key.clone(), manifest, &opts, plan, true).await;
         }
         self.loading.lock().unwrap().remove(&key.name);
+        if spawned.is_err() && self.wants_vlm(&manifest_for_switch, opts.images) {
+            self.no_vlm.lock().unwrap().insert(key.name.clone());
+        }
         let inst = Arc::new(spawned?);
         inst.active.fetch_add(1, Ordering::SeqCst);
         self.instances.lock().unwrap().insert(key, inst.clone());
@@ -387,8 +427,12 @@ impl Runner {
         }
         if let Some(want) = opts.num_ctx
             && want != inst.ctx
-            && inst.engine != "mlx"
+            && !inst.engine.starts_with("mlx")
         {
+            return None;
+        }
+        // Running on mlx-lm (text-only) but this request has images: reload on mlx-vlm.
+        if inst.engine == "mlx" && self.wants_vlm(m, opts.images) {
             return None;
         }
         if let Some(ka) = opts.keep_alive {
@@ -654,7 +698,25 @@ impl Runner {
                     manifest.name
                 );
             }
-            let bin = crate::mlx::server_bin(&self.cfg).ok_or_else(|| {
+            let runtime = if self.wants_vlm(&manifest, opts.images) {
+                Some(crate::mlx::Runtime::Vlm)
+            } else {
+                crate::mlx::runtime_for(&self.cfg, manifest.details.architecture.as_deref())
+            }
+            .ok_or_else(|| {
+                anyhow!(
+                    "{}: neither mlx-lm nor mlx-vlm supports the {} architecture yet",
+                    manifest.name,
+                    manifest.details.architecture.as_deref().unwrap_or("unknown")
+                )
+            })?;
+            let vlm = runtime == crate::mlx::Runtime::Vlm;
+            let bin = if vlm {
+                crate::mlx::vlm_server_bin(&self.cfg)
+            } else {
+                crate::mlx::server_bin(&self.cfg)
+            }
+            .ok_or_else(|| {
                 anyhow!(
                     "{} is an MLX model and the MLX runtime isn't installed. Install it from Settings, or run `cranium setup mlx`",
                     manifest.name
@@ -686,10 +748,13 @@ impl Runner {
             if let Some(p) = ls.mlx_prefill_step {
                 args.extend(["--prefill-step-size".into(), p.to_string()]);
             }
-            args.extend(crate::mlx::sampling_args(manifest.primary()));
+            // mlx-vlm reads generation_config.json itself and has no sampling flags.
+            if !vlm {
+                args.extend(crate::mlx::sampling_args(manifest.primary()));
+            }
             args.extend(manifest.params.extra_args.iter().cloned());
             let ctx = manifest.details.context_length.unwrap_or(0) as u32;
-            (bin, args, ctx, 1, dir, "mlx")
+            (bin, args, ctx, 1, dir, if vlm { "mlx-vlm" } else { "mlx" })
         } else {
             let bin = self.cfg.llama_server_bin()?;
             let plan = plan.as_ref().expect("llama.cpp models always get a plan");
@@ -909,7 +974,11 @@ impl Runner {
                 tokio::time::sleep(Duration::from_millis(100)).await; // let log readers drain
                 bail!(
                     "{} exited while loading {}:\n{}",
-                    if mlx { "mlx-lm" } else { "llama-server" },
+                    match inst.engine {
+                        "mlx" => "mlx-lm",
+                        "mlx-vlm" => "mlx-vlm",
+                        _ => "llama-server",
+                    },
                     inst.manifest.name,
                     inst.recent_logs(15).join("\n")
                 );
@@ -917,7 +986,22 @@ impl Runner {
             if let Ok(r) = self.http.get(&health).send().await
                 && r.status().is_success()
             {
-                break;
+                if inst.engine != "mlx-vlm" {
+                    break;
+                }
+                // mlx-vlm answers /health at once and loads the model in the
+                // background; it reports readiness (or why loading failed) there.
+                let h: serde_json::Value = r.json().await.unwrap_or_default();
+                if h["model_ready"].as_bool() == Some(true) {
+                    break;
+                }
+                if let Some(f) = h["preload_failures"].as_object()
+                    && let Some(err) = f.values().find_map(|v| v["error"].as_str())
+                {
+                    inst.kill();
+                    let first = err.lines().next().unwrap_or(err);
+                    bail!("mlx-vlm exited while loading {}:\n{first}", inst.manifest.name);
+                }
             }
             if started.elapsed() > LOAD_TIMEOUT {
                 inst.kill();
@@ -964,7 +1048,8 @@ impl Runner {
             tokio::time::sleep(Duration::from_millis(150)).await;
             inst.kill();
             bail!(
-                "mlx-lm exited while loading {} ({why}):\n{}",
+                "{} exited while loading {} ({why}):\n{}",
+                if inst.engine == "mlx-vlm" { "mlx-vlm" } else { "mlx-lm" },
                 inst.manifest.name,
                 inst.recent_logs(15).join("\n")
             );

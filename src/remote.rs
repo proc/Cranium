@@ -84,6 +84,8 @@ pub struct RemoteModel {
     /// The model's folder on disk, when known.
     #[serde(skip)]
     pub dir: Option<PathBuf>,
+    /// Cranium can load/unload it on the server.
+    pub manages_memory: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -343,6 +345,149 @@ impl Servers {
         )
     }
 
+    /// Whether Cranium can load/unload this server's models and see what's loaded.
+    pub fn manages_memory(s: &ServerCfg) -> bool {
+        matches!(s.kind.as_str(), "omlx" | "ollama" | "lmstudio")
+    }
+
+    /// Load a model into the server's memory (blocks until it's ready).
+    pub async fn load_model(&self, s: &ServerCfg, id: &str) -> Result<()> {
+        let root = s.v1();
+        let root = root.trim_end_matches("/v1");
+        let rb = match s.kind.as_str() {
+            "omlx" => self
+                .http
+                .post(format!("{root}/v1/models/{}/load", seg(id))),
+            "ollama" => self
+                .http
+                .post(format!("{root}/api/generate"))
+                .json(&serde_json::json!({ "model": id })),
+            "lmstudio" => self
+                .http
+                .post(format!("{root}/api/v1/models/load"))
+                .json(&serde_json::json!({ "model": id })),
+            // Anything else loads a model on first use: send it one token's worth of work.
+            _ => self.http.post(format!("{}/chat/completions", s.v1())).json(&serde_json::json!({
+                "model": id,
+                "messages": [{ "role": "user", "content": "hi" }],
+                "max_tokens": 1,
+            })),
+        };
+        let resp = self
+            .auth(s, rb.timeout(Duration::from_secs(600)))
+            .send()
+            .await?;
+        check(s, resp).await.map(|_| ())
+    }
+
+    /// Free a model's memory on the server. Ok(false) = it wasn't loaded.
+    pub async fn unload_model(&self, s: &ServerCfg, id: &str) -> Result<bool> {
+        let root = s.v1();
+        let root = root.trim_end_matches("/v1");
+        if s.kind == "lmstudio" {
+            // LM Studio unloads by instance; a model can have several.
+            let instances: Vec<String> = self
+                .lmstudio_models(s)
+                .await
+                .iter()
+                .filter(|m| m["key"].as_str() == Some(id))
+                .flat_map(|m| m["loaded_instances"].as_array().cloned().unwrap_or_default())
+                .filter_map(|i| i["id"].as_str().map(str::to_string))
+                .collect();
+            for inst in &instances {
+                let rb = self
+                    .http
+                    .post(format!("{root}/api/v1/models/unload"))
+                    .json(&serde_json::json!({ "instance_id": inst }))
+                    .timeout(Duration::from_secs(60));
+                let resp = self.auth(s, rb).send().await?;
+                if resp.status().as_u16() != 404 {
+                    check(s, resp).await?;
+                }
+            }
+            return Ok(!instances.is_empty());
+        }
+        let rb = match s.kind.as_str() {
+            "omlx" => self
+                .http
+                .post(format!("{root}/v1/models/{}/unload", seg(id))),
+            "ollama" => self
+                .http
+                .post(format!("{root}/api/generate"))
+                .json(&serde_json::json!({ "model": id, "keep_alive": 0 })),
+            _ => bail!("{} manages its own memory", s.name),
+        };
+        let resp = match self.auth(s, rb.timeout(Duration::from_secs(60))).send().await {
+            Ok(r) => r,
+            // Not running, so nothing is loaded.
+            Err(e) if e.is_connect() => return Ok(false),
+            Err(e) => return Err(e.into()),
+        };
+        if matches!(resp.status().as_u16(), 400 | 404) {
+            return Ok(false);
+        }
+        check(s, resp).await.map(|_| true)
+    }
+
+    /// LM Studio's native model list (`/api/v1/models`), with loaded instances.
+    /// Empty if it isn't running or is too old to have this API.
+    async fn lmstudio_models(&self, s: &ServerCfg) -> Vec<Value> {
+        let root = s.v1();
+        let root = root.trim_end_matches("/v1");
+        let rb = self
+            .http
+            .get(format!("{root}/api/v1/models"))
+            .timeout(Duration::from_secs(2));
+        let Ok(resp) = self.auth(s, rb).send().await else {
+            return vec![];
+        };
+        if !resp.status().is_success() {
+            return vec![];
+        }
+        resp.json::<Value>()
+            .await
+            .ok()
+            .and_then(|v| v["models"].as_array().cloned())
+            .unwrap_or_default()
+    }
+
+    /// Models the server has in memory right now (empty if it's not running).
+    pub async fn loaded(&self, s: &ServerCfg) -> Vec<LoadedRemote> {
+        let root = s.v1();
+        let root = root.trim_end_matches("/v1");
+        if s.kind == "lmstudio" {
+            return self
+                .lmstudio_models(s)
+                .await
+                .iter()
+                .filter(|m| m["loaded_instances"].as_array().is_some_and(|a| !a.is_empty()))
+                .filter_map(|m| {
+                    Some(LoadedRemote {
+                        id: m["key"].as_str()?.to_string(),
+                        loading: false,
+                        size: m["size_bytes"].as_u64(),
+                    })
+                })
+                .collect();
+        }
+        let url = match s.kind.as_str() {
+            "omlx" => format!("{root}/v1/models/status"),
+            "ollama" => format!("{root}/api/ps"),
+            _ => return vec![],
+        };
+        let rb = self.http.get(url).timeout(Duration::from_secs(2));
+        let Ok(resp) = self.auth(s, rb).send().await else {
+            return vec![];
+        };
+        if !resp.status().is_success() {
+            return vec![];
+        }
+        let Ok(v) = resp.json::<Value>().await else {
+            return vec![];
+        };
+        parse_loaded(&v)
+    }
+
     pub async fn start(&self, id: &str) -> Result<()> {
         let s = self
             .get(id)
@@ -350,6 +495,92 @@ impl Servers {
             .clone();
         self.ensure_up(&s).await.map(|_| ())
     }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct LoadedRemote {
+    pub id: String,
+    /// Still loading.
+    pub loading: bool,
+    /// Memory it uses, when the server says.
+    pub size: Option<u64>,
+}
+
+/// Read a "what's loaded" answer: oMLX's `/v1/models/status` or Ollama's `/api/ps`.
+/// Lenient about field names, since these APIs aren't formally specified.
+fn parse_loaded(v: &Value) -> Vec<LoadedRemote> {
+    let list = ["models", "data"]
+        .iter()
+        .find_map(|k| v[*k].as_array())
+        .or(v.as_array());
+    let mut out = vec![];
+    for m in list.into_iter().flatten() {
+        let Some(id) = ["id", "model_id", "name", "model"]
+            .iter()
+            .find_map(|k| m[*k].as_str())
+        else {
+            continue;
+        };
+        let status = ["status", "state"]
+            .iter()
+            .find_map(|k| m[*k].as_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let loading = status == "loading";
+        // Ollama's /api/ps lists only loaded models and has no status field.
+        let loaded = m["loaded"].as_bool().or(m["is_loaded"].as_bool()).unwrap_or(
+            matches!(status.as_str(), "loaded" | "ready" | "active" | "running")
+                || (status.is_empty() && m.get("size_vram").is_some()),
+        );
+        if !loaded && !loading {
+            continue;
+        }
+        let size = [
+            "memory_bytes",
+            "memory",
+            "estimated_size",
+            "estimated_memory",
+            "size_vram",
+            "size",
+        ]
+        .iter()
+        .find_map(|k| m[*k].as_u64());
+        out.push(LoadedRemote {
+            id: id.to_string(),
+            loading,
+            size,
+        });
+    }
+    out
+}
+
+/// Turn an error response into a readable message.
+async fn check(s: &ServerCfg, resp: reqwest::Response) -> Result<Value> {
+    let code = resp.status();
+    let v: Value = resp.json().await.unwrap_or(Value::Null);
+    if code.is_success() {
+        return Ok(v);
+    }
+    let msg = v["error"]["message"]
+        .as_str()
+        .or(v["error"].as_str())
+        .or(v["detail"].as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("HTTP {}", code.as_u16()));
+    bail!("{}: {msg}", s.name)
+}
+
+/// Percent-encode one URL path segment (model ids may contain `/`).
+fn seg(s: &str) -> String {
+    let mut out = String::new();
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Don't leak keys through the status API.
@@ -381,6 +612,7 @@ fn bare(s: &ServerCfg, id: &str) -> RemoteModel {
         speech: lower.contains("tts") || lower.contains("whisper"),
         path: None,
         dir: None,
+        manages_memory: Servers::manages_memory(s),
     }
 }
 
@@ -512,11 +744,11 @@ fn omlx_catalog(s: &ServerCfg) -> Vec<RemoteModel> {
     let mut out = vec![];
     for root in crate::sources::omlx_dirs() {
         for dir in crate::sources::omlx_model_folders(&root) {
-            let id = dir
-                .strip_prefix(&root)
-                .unwrap_or(&dir)
-                .to_string_lossy()
-                .replace('\\', "/");
+            // oMLX names a model by its folder (no org), so the name stays the
+            // same whether or not the server is running.
+            let Some(id) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+                continue;
+            };
             let mut m = from_hf_dir(s, &id, &dir);
             m.dir = Some(dir);
             out.push(m);
@@ -672,4 +904,27 @@ fn lmstudio_port(bin: &std::path::Path) -> u64 {
         .unwrap_or(1234);
     *CACHE.lock().unwrap() = Some((Instant::now(), port));
     port
+}
+
+#[cfg(test)]
+mod loaded_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_omlx_and_ollama_status() {
+        let omlx = json!({ "models": [
+            { "id": "A", "loaded": true, "estimated_size": 100 },
+            { "id": "B", "loaded": false },
+            { "id": "C", "status": "loading" },
+        ]});
+        let got = parse_loaded(&omlx);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0], LoadedRemote { id: "A".into(), loading: false, size: Some(100) });
+        assert!(got[1].loading);
+
+        let ollama = json!({ "models": [{ "name": "qwen3:8b", "model": "qwen3:8b", "size_vram": 5 }] });
+        assert_eq!(parse_loaded(&ollama)[0].size, Some(5));
+        assert_eq!(seg("org/m 1"), "org%2Fm%201");
+    }
 }

@@ -99,6 +99,7 @@ fn load_opts(
     embedding: bool,
 ) -> LoadOpts {
     LoadOpts {
+        images: false,
         num_ctx: options
             .and_then(|o| o.get("num_ctx"))
             .and_then(Value::as_u64)
@@ -245,9 +246,10 @@ async fn upstream(
     http: &reqwest::Client,
     target: &Target,
     path: &str,
-    body: Value,
+    mut body: Value,
 ) -> ApiResult<impl Stream<Item = anyhow::Result<Ev>> + Send + use<>> {
     let sent = Instant::now();
+    target.add_sampling_defaults(&mut body);
     let resp = target.post(http, path).json(&body).send().await?;
     if !resp.status().is_success() {
         let status = resp.status();
@@ -534,9 +536,11 @@ async fn load_or_unload(
 ) -> ApiResult {
     let unload = keep_alive.and_then(parse_keep_alive) == Some(Some(Duration::ZERO));
     let name = if crate::remote::is_remote(model) {
-        // Remote servers manage their own memory; "load" just makes sure the server is up.
-        if !unload {
-            s.target(model, LoadOpts::default()).await?;
+        // oMLX and Ollama can load/unload on request; other servers just get started.
+        if unload {
+            s.unload_remote(model).await?;
+        } else {
+            s.load_remote(model).await?;
         }
         model.to_string()
     } else {
@@ -571,12 +575,11 @@ pub async fn chat(State(s): S, JBody(req): JBody<ChatReq>) -> ApiResult {
 
 async fn chat_impl(s: &super::AppState, req: ChatReq, track: Track) -> ApiResult {
     let started = Instant::now();
-    let target = s
-        .target(
-            &req.model,
-            load_opts(req.options.as_ref(), req.keep_alive.as_ref(), false),
-        )
-        .await?;
+    let opts = LoadOpts {
+        images: super::has_images(&req.messages),
+        ..load_opts(req.options.as_ref(), req.keep_alive.as_ref(), false)
+    };
+    let target = s.target(&req.model, opts).await?;
     let load = started.elapsed();
     let m = target.manifest();
 
@@ -627,12 +630,11 @@ pub async fn generate(State(s): S, JBody(req): JBody<GenerateReq>) -> ApiResult 
 
 async fn generate_impl(s: &super::AppState, req: GenerateReq, track: Track) -> ApiResult {
     let started = Instant::now();
-    let target = s
-        .target(
-            &req.model,
-            load_opts(req.options.as_ref(), req.keep_alive.as_ref(), false),
-        )
-        .await?;
+    let opts = LoadOpts {
+        images: !req.images.is_empty(),
+        ..load_opts(req.options.as_ref(), req.keep_alive.as_ref(), false)
+    };
+    let target = s.target(&req.model, opts).await?;
     let load = started.elapsed();
     let m = target.manifest();
 

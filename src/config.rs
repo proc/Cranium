@@ -16,6 +16,9 @@ pub struct Config {
     pub llama_server: Option<PathBuf>,
     /// Path to `mlx_lm.server` (for MLX models on Apple Silicon). Auto-detected when unset.
     pub mlx_server: Option<PathBuf>,
+    /// Path to `mlx_vlm.server` (MLX architectures mlx-lm lacks). Auto-detected when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mlx_vlm_server: Option<PathBuf>,
     /// Which llama.cpp to use: `auto` (Cranium's own if installed, else the
     /// system's), `managed` or `system`. An explicit `llama_server` path wins.
     pub llama_source: String,
@@ -69,6 +72,7 @@ impl Default for Config {
             host: DEFAULT_HOST.into(),
             llama_server: None,
             mlx_server: None,
+            mlx_vlm_server: None,
             llama_source: "auto".into(),
             llama_repo: "official".into(),
             llama_channel: "stable".into(),

@@ -1,6 +1,7 @@
 //! Where a request goes: a local llama-server (via a [`Lease`]) or a
 //! connected remote server. Both speak the OpenAI API under `/v1`.
 
+use serde_json::Value;
 use super::AppState;
 use crate::remote::{self, ServerCfg};
 use crate::runner::{Lease, LoadOpts};
@@ -46,6 +47,30 @@ impl Target {
         }
     }
 
+    /// mlx-vlm has no sampling flags: put the model's defaults into the request
+    /// wherever the client (or the model's own settings) left them unset.
+    pub fn add_sampling_defaults(&self, body: &mut Value) {
+        let (Target::Local(l), Some(obj)) = (self, body.as_object_mut()) else {
+            return;
+        };
+        if l.engine != "mlx-vlm" {
+            return;
+        }
+        for (k, v) in crate::mlx::sampling_defaults(l.manifest.primary()) {
+            if obj.get(k).is_none_or(Value::is_null) {
+                obj.insert(k.into(), v);
+            }
+        }
+        // mlx-vlm's default seed is a fixed 0, so every reply to the same prompt would be
+        // identical. A fresh seed per request, unless the client chose one.
+        if obj.get("seed").is_none_or(Value::is_null) {
+            let mut b = [0u8; 4];
+            if getrandom::fill(&mut b).is_ok() {
+                obj.insert("seed".into(), (u32::from_le_bytes(b) >> 1).into());
+            }
+        }
+    }
+
     /// POST to an OpenAI-style path relative to `/v1` (e.g. `/chat/completions`).
     pub fn post(&self, http: &reqwest::Client, path: &str) -> reqwest::RequestBuilder {
         match self {
@@ -64,6 +89,27 @@ impl Target {
 impl AppState {
     pub fn servers(&self) -> std::sync::Arc<remote::Servers> {
         self.servers.read().unwrap().clone()
+    }
+
+    /// Load a server model into that server's memory (starting the server if needed).
+    pub async fn load_remote(&self, name: &str) -> anyhow::Result<()> {
+        let servers = self.servers();
+        let (server, id) = servers.resolve(name).await?;
+        if remote::Servers::manages_memory(&server) {
+            servers.load_model(&server, &id).await?;
+        }
+        Ok(())
+    }
+
+    /// Free a server model's memory. Never starts the server.
+    pub async fn unload_remote(&self, name: &str) -> anyhow::Result<bool> {
+        let servers = self.servers();
+        let (sid, mid) = remote::split(name).ok_or_else(|| anyhow::anyhow!("not a server model: {name}"))?;
+        let server = servers
+            .get(sid)
+            .ok_or_else(|| anyhow::anyhow!("no connected server named '{sid}'"))?
+            .clone();
+        servers.unload_model(&server, mid).await
     }
 
     /// Resolve a model name to something we can send requests to, loading or
@@ -116,6 +162,15 @@ impl AppState {
         {
             return self.via_app(app, manifest).await;
         }
+        // An image chat on a model mlx-lm runs: it switches to mlx-vlm. If mlx-vlm
+        // can't load these files, image chats (only) go to the app's server.
+        let image_switch = self.runner.image_switch(&manifest, opts.images);
+        if let Some(app) = app
+            && image_switch
+            && self.runner.vlm_failed(&manifest.name)
+        {
+            return self.via_app(app, manifest).await;
+        }
         match self.runner.acquire(&manifest.name, opts).await {
             Ok(lease) => Ok(Target::Local(lease)),
             // No MLX runtime yet, or mlx-lm can't load it: the app's own server can.
@@ -123,7 +178,8 @@ impl AppState {
                 let app = app.unwrap();
                 tracing::info!("{}: {e:#}; using {app}'s server instead", manifest.name);
                 // Remember only real load failures; a missing runtime can be installed.
-                let load_failed = e.to_string().contains("exited while loading");
+                let load_failed =
+                    e.to_string().contains("exited while loading") && !image_switch;
                 match self.via_app(app, manifest.clone()).await {
                     Ok(t) => {
                         if load_failed {

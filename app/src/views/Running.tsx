@@ -90,10 +90,12 @@ export default function Running() {
                   <div className="muted small mono">{m.name}</div>
                 </div>
                 <div className="row gap">
-                  <button className="btn sm" onClick={() => setLogsFor(m.name)}>
-                    <ScrollText size={14} /> Logs
-                  </button>
-                  <button className="btn sm" onClick={() => api.unload(m.name)}>
+                  {m.engine !== "server" && (
+                    <button className="btn sm" onClick={() => setLogsFor(m.name)}>
+                      <ScrollText size={14} /> Logs
+                    </button>
+                  )}
+                  <button className="btn sm" onClick={() => api.unload(m.name).catch(() => {})}>
                     <Power size={14} /> Unload
                   </button>
                 </div>
@@ -104,13 +106,19 @@ export default function Running() {
                 .map((a) => (
                   <ActivityRow key={a.id} a={a} />
                 ))}
+              {m.engine === "server" ? (
               <div className="run-stats">
-                <Stat k="Engine" v={m.engine === "mlx" ? "MLX" : "llama.cpp"} />
+                <Stat k="Runs in" v={m.server_name ?? "Server"} />
+                {m.size > 0 && <Stat k="Memory" v={fmtBytes(m.size)} />}
+              </div>
+              ) : (
+              <div className="run-stats">
+                <Stat k="Engine" v={m.engine === "mlx" ? "MLX" : m.engine === "mlx-vlm" ? "MLX (mlx-vlm)" : "llama.cpp"} />
                 <Stat k="Memory" v={m.kv_bytes ? `${fmtBytes(m.size)} (${fmtBytes(m.kv_bytes)} KV)` : fmtBytes(m.size)} />
                 <Stat
                   k="Context"
                   v={
-                    m.engine === "mlx"
+                    m.engine?.startsWith("mlx")
                       ? `${m.context_length.toLocaleString()} max`
                       : `${m.context_length.toLocaleString()}${m.ctx_auto ? " · auto" : ""}${m.cache_type && m.cache_type !== "f16" ? ` · ${m.cache_type} KV` : ""}${m.speculative ? ` · ${m.speculative} speculative` : ""}`
                   }
@@ -121,6 +129,7 @@ export default function Running() {
                 <Stat k="Unloads in" v={m.expires_in_secs === null ? "never" : m.active_requests > 0 ? "—" : fmtDuration(m.expires_in_secs)} />
                 <Stat k="PID / port" v={`${m.pid ?? "?"} / ${m.port}`} />
               </div>
+              )}
             </div>
             )
           ))}
