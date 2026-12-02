@@ -29,6 +29,8 @@ export default function Running() {
   }, []);
 
   const used = (list ?? []).reduce((a, m) => a + m.size, 0);
+  // mem.free counts idle models as reclaimable (they unload to make room).
+  const idle = (list ?? []).some((m) => m.state !== "loading" && !m.server_name && m.active_requests === 0);
 
   return (
     <div className="split">
@@ -42,7 +44,7 @@ export default function Running() {
             <div className="row between small">
               <span>{memoryLabel(mem)}</span>
               <span className="muted">
-                {fmtBytes(used)} of {fmtBytes(mem.total)} used by models · {fmtBytes(mem.free)} free for the next one
+                {fmtBytes(used)} of {fmtBytes(mem.total)} used by models · {fmtBytes(mem.free)} {idle ? "available for the next one (idle models unload to make room)" : "free for the next one"}
               </span>
             </div>
             <div className="progress">
