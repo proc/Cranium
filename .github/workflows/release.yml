@@ -1,7 +1,7 @@
 # Build the desktop app for every platform and attach the installers to a
 # draft GitHub release. Start it by pushing a version tag:
 #
-#   scripts/bump-version.sh patch --tag && git push --follow-tags
+#   scripts/bump-version.sh patch && git push --follow-tags
 #
 # macOS signing + notarization turn on when these repository secrets exist:
 #   APPLE_CERTIFICATE           base64 of the "Developer ID Application" .p12

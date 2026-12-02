@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Bump Cranium's version everywhere it's recorded.
 #
-#   scripts/bump-version.sh patch|minor|major|<x.y.z> [--tag]
+#   scripts/bump-version.sh patch|minor|major|<x.y.z> [--no-tag]
 #
 # Updates Cargo.toml, app/src-tauri/Cargo.toml, app/package.json,
-# app/src-tauri/tauri.conf.json and both lockfiles. With --tag it also
-# commits the change and creates the `v<x.y.z>` tag; push it with
+# app/src-tauri/tauri.conf.json and both lockfiles, commits the change and
+# creates the `v<x.y.z>` tag (--no-tag: only edit the files). Giving the
+# current version just tags it, if it isn't tagged yet. Then run
 #   git push --follow-tags
 # to start the release workflow.
 set -euo pipefail
@@ -13,11 +14,16 @@ set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
-usage() { sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; exit 1; }
 [[ $# -ge 1 ]] || usage
 bump="$1"
-tag=false
-[[ "${2:-}" == "--tag" ]] && tag=true
+tag=true
+case "${2:-}" in
+  "") ;;
+  --no-tag) tag=false ;;
+  --tag) ;; # the default; accepted for old habits
+  *) usage ;;
+esac
 
 current="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
 IFS=. read -r major minor patch <<<"${current%%-*}"
@@ -29,11 +35,22 @@ case "$bump" in
   *) usage ;;
 esac
 [[ "$next" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]] || { echo "not a version: $next" >&2; exit 1; }
-[[ "$next" != "$current" ]] || { echo "already at $current" >&2; exit 1; }
 
 if $tag; then
-  [[ -z "$(git status --porcelain)" ]] || { echo "commit or stash your changes before using --tag" >&2; exit 1; }
+  # Untracked files (e.g. .DS_Store) don't matter; uncommitted edits would end up in the release commit.
+  [[ -z "$(git status --porcelain --untracked-files=no)" ]] || {
+    echo "commit or stash your changes first (or use --no-tag)" >&2
+    exit 1
+  }
   git rev-parse -q --verify "refs/tags/v$next" >/dev/null && { echo "tag v$next already exists" >&2; exit 1; }
+fi
+
+if [[ "$next" == "$current" ]]; then
+  $tag || { echo "already at $current" >&2; exit 1; }
+  # Already bumped (e.g. with --no-tag) but never tagged: tag it now.
+  git tag -a "v$next" -m "Cranium v$next"
+  echo "Tagged v$next. Push with: git push --follow-tags"
+  exit 0
 fi
 
 echo "Cranium $current → $next"
