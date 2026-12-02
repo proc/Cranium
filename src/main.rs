@@ -138,7 +138,7 @@ enum Cmd {
     },
     /// Install an optional runtime: `cranium setup mlx` (MLX models on Apple Silicon)
     Setup { runtime: String },
-    /// Show the on-disk KV cache of MLX models, or empty it: `cranium cache [clear]`
+    /// Show MLX models' prompt caches (disk and RAM), or empty them: `cranium cache [clear]`
     Cache { action: Option<String> },
     /// Show llama-server logs for a model
     Logs {
@@ -231,7 +231,7 @@ async fn run(cli: Cli) -> anyhow::Result<()> {
         } => cli::create(&name, file, from, mmproj, system, ctx, params, args),
         Cmd::Stop { model } => cli::stop(&cfg, &model).await,
         Cmd::Setup { runtime } => cli::setup(&runtime),
-        Cmd::Cache { action } => cli::cache(&cfg, action.as_deref()),
+        Cmd::Cache { action } => cli::cache(&cfg, action.as_deref()).await,
         Cmd::Update {
             check,
             channel,

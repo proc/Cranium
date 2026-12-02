@@ -1038,8 +1038,9 @@ pub fn setup(runtime: &str) -> Result<()> {
     }
 }
 
-/// `cranium cache [clear]` — the paged KV cache MLX models keep on disk.
-pub fn cache(cfg: &Config, action: Option<&str>) -> Result<()> {
+/// `cranium cache [clear]` — MLX models' prompt caches: the paged one on disk
+/// and, through a running daemon, the ones loaded models keep in RAM.
+pub async fn cache(cfg: &Config, action: Option<&str>) -> Result<()> {
     use cranium::kvcache;
     match action {
         None | Some("show") => {
@@ -1056,12 +1057,41 @@ pub fn cache(cfg: &Config, action: Option<&str>) -> Result<()> {
                 println!("  {:>10}  {}", human_size(m.bytes), m.model);
             }
             println!("{}", kvcache::dir().display());
+            let c = Client::new(cfg);
+            if c.alive().await {
+                if let Ok(v) = c.get("/api/kv-cache").await {
+                    for m in v["ram"].as_array().into_iter().flatten() {
+                        println!(
+                            "in RAM: {:>10}  {} ({} prompts)",
+                            human_size(m["bytes"].as_u64().unwrap_or(0)),
+                            m["model"].as_str().unwrap_or("?"),
+                            m["sequences"].as_u64().unwrap_or(0),
+                        );
+                    }
+                }
+            }
             Ok(())
         }
         Some("clear") => {
             let u = kvcache::usage();
-            kvcache::clear()?;
-            println!("removed {} ({} pages)", human_size(u.bytes), u.pages);
+            let c = Client::new(cfg);
+            if c.alive().await {
+                // The daemon also empties loaded models' RAM caches.
+                let r = c.http.delete(format!("{}/api/kv-cache", c.base)).send().await?;
+                let v: Value = Client::check(r).await?.json().await?;
+                println!(
+                    "removed {} on disk ({} pages) and {} in RAM",
+                    human_size(u.bytes),
+                    u.pages,
+                    human_size(v["ram_bytes"].as_u64().unwrap_or(0)),
+                );
+                for name in v["not_cleared"].as_array().into_iter().flatten() {
+                    eprintln!("couldn't clear the RAM cache of {} (reload it to)", name.as_str().unwrap_or("?"));
+                }
+            } else {
+                kvcache::clear()?;
+                println!("removed {} ({} pages)", human_size(u.bytes), u.pages);
+            }
             Ok(())
         }
         Some(other) => bail!("unknown action '{other}' (use: cranium cache [clear])"),

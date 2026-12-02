@@ -419,6 +419,11 @@ input.attention { border-color: var(--warn); box-shadow: 0 0 0 3px color-mix(in 
 /* ---------- settings ---------- */
 .settings-section { padding: 18px 0; border-top: 1px solid var(--border); display: flex; flex-direction: column; gap: 12px; }
 .settings-section:first-of-type { border-top: 0; padding-top: 0; }
+.settings-head { position: sticky; top: 0; z-index: 3; background: var(--bg); padding-bottom: 0; gap: 14px; }
+.settings-tabs button { display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; text-transform: none; }
+.settings-tabs button svg { opacity: 0.75; }
+.settings-tabs button.on svg { opacity: 1; color: var(--accent); }
+.settings-panel { padding-top: 20px; min-height: 50vh; }
 .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; }
 .status-line { display: flex; gap: 8px; align-items: center; font-size: 13px; }
 .save-bar { position: sticky; bottom: 0; z-index: 2; display: flex; justify-content: flex-end; align-items: center; gap: 12px; padding: 12px 0; background: var(--bg); border-top: 1px solid var(--border); }

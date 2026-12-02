@@ -22,8 +22,12 @@ conversations are in play. This wraps that cache with a cold tier on disk:
 * The folder is shared by all models and kept under a byte limit, dropping the
   least recently used pages first.
 
+It also lets Cranium empty the in-RAM prompt cache: `DELETE /cranium/prompt-cache`
+on the server's port (`GET` reports what it holds).
+
 Run as `python mlx_paged_cache.py <mlx_lm.server arguments>`. Configured by
-environment: CRANIUM_KV_DIR, CRANIUM_KV_MAX_BYTES, CRANIUM_KV_BLOCK. If
+environment: CRANIUM_KV_DIR (paging is off without it), CRANIUM_KV_MAX_BYTES,
+CRANIUM_KV_BLOCK. If
 anything about mlx-lm's internals doesn't match, the stock server runs.
 """
 
@@ -604,31 +608,144 @@ def make_paged_cache(base, store):
     return PagedPromptCache
 
 
+class _Clearable:
+    """Every prompt cache the server makes, so an HTTP request can empty them.
+
+    mlx-lm only touches its cache from the generation thread; the lock lets the
+    HTTP thread clear it between those calls. Fetches return copies, so a
+    request that's generating keeps its own cache."""
+
+    instances = []
+
+
+def make_clearable_cache(base):
+    import threading as _t
+
+    class ClearablePromptCache(base):
+        def __init__(self, *args, **kwargs):
+            self._cranium_lock = _t.RLock()
+            super().__init__(*args, **kwargs)
+            _Clearable.instances.append(self)
+
+        def fetch_nearest_cache(self, *args, **kwargs):
+            with self._cranium_lock:
+                return super().fetch_nearest_cache(*args, **kwargs)
+
+        def insert_cache(self, *args, **kwargs):
+            with self._cranium_lock:
+                return super().insert_cache(*args, **kwargs)
+
+        def trim_to(self, *args, **kwargs):
+            with self._cranium_lock:
+                return super().trim_to(*args, **kwargs)
+
+        def clear(self):
+            """Drop every cached prompt; returns (sequences, bytes) freed."""
+            with self._cranium_lock:
+                n, nbytes = len(self), self.nbytes
+                super().trim_to(n_sequences=0, n_bytes=0)
+                return n, nbytes
+
+    return ClearablePromptCache
+
+
+def prompt_cache_stats():
+    caches = list(_Clearable.instances)
+    return {
+        "sequences": sum(len(c) for c in caches),
+        "bytes": sum(c.nbytes for c in caches),
+    }
+
+
+def clear_prompt_caches():
+    n = nbytes = 0
+    for c in list(_Clearable.instances):
+        a, b = c.clear()
+        n += a
+        nbytes += b
+    try:
+        import mlx.core as mx
+
+        mx.clear_cache()  # hand the freed buffers back to the system
+    except Exception:
+        pass
+    log.info("prompt cache cleared: %d prompts, %.0f MB", n, nbytes / 1e6)
+    return {"sequences": n, "bytes": nbytes}
+
+
+CONTROL_PATH = "/cranium/prompt-cache"
+
+
+def install_control(server):
+    """`GET /cranium/prompt-cache`: what the RAM cache holds. `DELETE`: empty it."""
+    handler = server.APIHandler
+
+    def reply(self, status, body):
+        data = json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    orig_get = handler.do_GET
+
+    def do_GET(self):
+        if self.path == CONTROL_PATH:
+            return reply(self, 200, prompt_cache_stats())
+        return orig_get(self)
+
+    def do_DELETE(self):
+        if self.path == CONTROL_PATH:
+            try:
+                return reply(self, 200, clear_prompt_caches())
+            except Exception as e:
+                return reply(self, 500, {"error": str(e)})
+        return reply(self, 404, {"error": "not found"})
+
+    handler.do_GET = do_GET
+    handler.do_DELETE = do_DELETE
+
+
 def install():
-    """Swap mlx-lm's prompt cache for the paged one. False if that isn't possible."""
-    directory = os.environ.get("CRANIUM_KV_DIR")
-    if not directory:
-        return False
+    """Make mlx-lm's prompt cache clearable over HTTP and, when CRANIUM_KV_DIR is
+    set, page it to disk. Each part falls back to stock mlx-lm if it can't hook in."""
     try:
         import mlx_lm.server as server
-
-        base = server.LRUPromptCache
-        for attr in ("fetch_nearest_cache", "insert_cache"):
-            if not callable(getattr(base, attr, None)):
-                raise RuntimeError(f"LRUPromptCache.{attr} is missing")
-        max_bytes = int(os.environ.get("CRANIUM_KV_MAX_BYTES", str(16 << 30)))
-        store = PageStore(directory, max_bytes)
-        server.LRUPromptCache = make_paged_cache(base, store)
-        print(
-            f"kv-ssd: paged KV cache at {directory} "
-            f"({store.total / 1e9:.1f} of {max_bytes / 1e9:.1f} GB used, {BLOCK}-token pages)",
-            file=sys.stderr,
-            flush=True,
-        )
-        return True
     except Exception as e:
-        print(f"kv-ssd: disabled ({e}); using mlx-lm's in-memory cache", file=sys.stderr, flush=True)
+        print(f"kv-ssd: disabled ({e})", file=sys.stderr, flush=True)
         return False
+
+    base = server.LRUPromptCache
+    for attr in ("fetch_nearest_cache", "insert_cache", "trim_to"):
+        if not callable(getattr(base, attr, None)):
+            print(f"kv-ssd: disabled (LRUPromptCache.{attr} is missing)", file=sys.stderr, flush=True)
+            return False
+
+    paged = False
+    directory = os.environ.get("CRANIUM_KV_DIR")
+    if directory:
+        try:
+            max_bytes = int(os.environ.get("CRANIUM_KV_MAX_BYTES", str(16 << 30)))
+            store = PageStore(directory, max_bytes)
+            base = make_paged_cache(base, store)
+            paged = True
+            print(
+                f"kv-ssd: paged KV cache at {directory} "
+                f"({store.total / 1e9:.1f} of {max_bytes / 1e9:.1f} GB used, {BLOCK}-token pages)",
+                file=sys.stderr,
+                flush=True,
+            )
+        except Exception as e:
+            print(f"kv-ssd: disabled ({e}); using mlx-lm's in-memory cache", file=sys.stderr, flush=True)
+
+    try:
+        server.LRUPromptCache = make_clearable_cache(base)
+        install_control(server)
+    except Exception as e:
+        print(f"prompt cache control unavailable ({e})", file=sys.stderr, flush=True)
+        server.LRUPromptCache = base
+    return paged
 
 
 if __name__ == "__main__":

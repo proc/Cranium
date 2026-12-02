@@ -1255,6 +1255,17 @@ impl Runner {
         }
     }
 
+    /// Base URLs of the loaded mlx-lm models (their prompt caches can be cleared).
+    pub fn mlx_urls(&self) -> Vec<(String, String)> {
+        self.instances
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|i| i.engine == "mlx")
+            .map(|i| (i.manifest.name.clone(), i.base_url()))
+            .collect()
+    }
+
     pub fn running(&self) -> Vec<RunningModel> {
         let now = Instant::now();
         let full = self.gpu.read().unwrap().full;

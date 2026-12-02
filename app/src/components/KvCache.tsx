@@ -14,12 +14,14 @@ export default function KvCache({ cfg, up }: { cfg: Config; up: (patch: Partial<
   }, []);
 
   const clear = async () => {
-    if (!info || !confirm(`Delete the KV cache on disk (${fmtBytes(info.bytes)})? Prompts seen before will be processed again.`)) return;
+    if (!info) return;
+    const what = [info.bytes > 0 && `${fmtBytes(info.bytes)} on disk`, info.ram_bytes > 0 && `${fmtBytes(info.ram_bytes)} in loaded models' memory`].filter(Boolean).join(" and ");
+    if (!confirm(`Clear the MLX prompt cache${what ? ` (${what})` : ""}? Prompts seen before will be processed again.`)) return;
     setBusy(true);
     try {
-      await api.clearKvCache();
+      const r = await api.clearKvCache();
       await load();
-      setError(null);
+      setError(r.not_cleared?.length ? `Couldn't clear the memory cache of ${r.not_cleared.join(", ")}. Reload the model to clear it.` : null);
     } catch (e: any) {
       setError(e.message);
     } finally {
@@ -33,15 +35,19 @@ export default function KvCache({ cfg, up }: { cfg: Config; up: (patch: Partial<
 
   return (
     <section className="settings-section">
+      <h3>MLX prompt cache</h3>
+      <p className="muted small">
+        Loaded MLX models keep recent prompts' KV caches in memory, so a prompt that starts like an earlier one only processes what's new.
+      </p>
       <div className="row between">
-        <h3>KV cache on disk (MLX)</h3>
+        <span>Also save it to disk</span>
         <label className="switch">
           <input type="checkbox" checked={on} onChange={(e) => up({ kv_ssd_cache: e.target.checked })} />
           <span />
         </label>
       </div>
       <p className="muted small">
-        Saves each conversation's KV cache to disk in 256-token pages as it grows. A prompt whose beginning was seen before, even before the model was unloaded or Cranium
+        Saves each conversation's KV cache in 256-token pages as it grows. A prompt whose beginning was seen before, even before the model was unloaded or Cranium
         restarted, is read back instead of processed again. Conversations that start the same way share pages.
       </p>
       {on && (
@@ -62,13 +68,12 @@ export default function KvCache({ cfg, up }: { cfg: Config; up: (patch: Partial<
       {info && (
         <div className="row gap wrap">
           <span className="small">
-            {info.pages === 0 ? "Nothing cached yet" : `${fmtBytes(info.bytes)} used of ${fmtBytes(info.limit_bytes)} · ${(info.pages * 256).toLocaleString()} tokens`}
+            {info.pages === 0 ? "Nothing on disk" : `${fmtBytes(info.bytes)} on disk of ${fmtBytes(info.limit_bytes)} · ${(info.pages * 256).toLocaleString()} tokens`}
+            {info.ram_sequences > 0 && ` · ${fmtBytes(info.ram_bytes)} in memory (${info.ram_sequences} prompt${info.ram_sequences === 1 ? "" : "s"})`}
           </span>
-          {info.pages > 0 && (
-            <button className="btn sm" disabled={busy} onClick={clear}>
-              <Trash2 size={14} /> Clear
-            </button>
-          )}
+          <button className="btn sm" disabled={busy || (info.pages === 0 && info.ram_sequences === 0)} onClick={clear} title="Empty the prompt cache in loaded MLX models' memory and on disk">
+            <Trash2 size={14} /> Clear prompt cache
+          </button>
         </div>
       )}
       {info && info.models.length > 1 && (

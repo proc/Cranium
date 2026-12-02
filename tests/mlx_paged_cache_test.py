@@ -162,5 +162,32 @@ for k in range(5):
     t = [random.randrange(500) for _ in range(520)]; c = make_prompt_cache(model); run(t, c)
     pc5.insert_cache(KEY, t, c)
 store5.flush()
+
+# 11. clearing the RAM prompt cache, directly and over the control endpoint
+import json, threading, urllib.request
+import mlx_lm.server as server
+from http.server import ThreadingHTTPServer
+CP = P.make_clearable_cache(P.make_paged_cache(LRUPromptCache, store5))(10)
+assert CP in P._Clearable.instances
+c = make_prompt_cache(model); t = [random.randrange(500) for _ in range(300)]; run(t, c)
+CP.insert_cache(KEY, t[:], c)
+assert P.prompt_cache_stats()["sequences"] >= 1 and P.prompt_cache_stats()["bytes"] > 0
+P.install_control(server)
+class G:  # what APIHandler.__init__ needs
+    cli_args = type("A", (), {"allowed_origins": ["*"]})()
+httpd = ThreadingHTTPServer(("127.0.0.1", 0), lambda *a, **k: server.APIHandler(G(), *a, **k))
+threading.Thread(target=httpd.serve_forever, daemon=True).start()
+url = f"http://127.0.0.1:{httpd.server_address[1]}{P.CONTROL_PATH}"
+before = json.load(urllib.request.urlopen(url))
+assert before["sequences"] >= 1, before
+freed = json.load(urllib.request.urlopen(urllib.request.Request(url, method="DELETE")))
+assert freed["sequences"] == before["sequences"] and freed["bytes"] == before["bytes"], freed
+assert len(CP) == 0 and CP.nbytes == 0
+assert json.load(urllib.request.urlopen(url)) == {"sequences": 0, "bytes": 0}
+got, rest = CP.fetch_nearest_cache(KEY, t[:] + [1])  # the disk tier still serves it
+assert got is not None, "disk pages are cleared separately"
+httpd.shutdown()
+print("clear OK")
+
 print("OK")
 shutil.rmtree(d)

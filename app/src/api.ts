@@ -268,6 +268,10 @@ export type KvCacheInfo = {
   bytes: number;
   pages: number;
   models: { model: string; bytes: number; pages: number }[];
+  /** Prompt caches loaded mlx-lm models keep in RAM. */
+  ram_bytes: number;
+  ram_sequences: number;
+  ram: { model: string; bytes: number; sequences: number }[];
 };
 
 export type MemoryInfo = {
@@ -476,7 +480,7 @@ export const api = {
   config: () => req<Config>("GET", "/api/config"),
   memory: () => req<MemoryInfo>("GET", "/api/memory"),
   kvCache: () => req<KvCacheInfo>("GET", "/api/kv-cache"),
-  clearKvCache: () => req("DELETE", "/api/kv-cache"),
+  clearKvCache: () => req<{ ram_bytes: number; not_cleared: string[] }>("DELETE", "/api/kv-cache"),
   saveConfig: (c: Config) => req<{ restart_required: boolean }>("PUT", "/api/config", c),
   sources: () => req<{ imports: ImportSource[]; servers: ServerStatus[] }>("GET", "/api/sources"),
   syncSources: () => req("POST", "/api/sources/sync"),

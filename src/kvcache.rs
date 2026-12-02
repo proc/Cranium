@@ -36,11 +36,9 @@ pub struct Launch {
 }
 
 /// The launch recipe for `mlx_lm.server` at `server_bin`, or None when the
-/// cache is off or the server's Python can't be found (the stock server runs).
+/// server's Python can't be found (the stock server runs). The launcher is
+/// used even with the disk cache off, so the RAM prompt cache can be cleared.
 pub fn launch(cfg: &Config, server_bin: &Path) -> Option<Launch> {
-    if !cfg.kv_ssd_cache {
-        return None;
-    }
     let python = python_of(server_bin)?;
     let d = dir();
     std::fs::create_dir_all(&d).ok()?;
@@ -48,15 +46,20 @@ pub fn launch(cfg: &Config, server_bin: &Path) -> Option<Launch> {
     if std::fs::read_to_string(&script).ok().as_deref() != Some(LAUNCHER) {
         std::fs::write(&script, LAUNCHER).ok()?;
     }
-    Some(Launch {
-        python,
-        script,
-        env: vec![
+    let env = if cfg.kv_ssd_cache {
+        vec![
             ("CRANIUM_KV_DIR".into(), d.display().to_string()),
             ("CRANIUM_KV_MAX_BYTES".into(), limit_bytes(cfg).to_string()),
-        ],
-    })
+        ]
+    } else {
+        vec![]
+    };
+    Some(Launch { python, script, env })
 }
+
+/// Path on a running mlx-lm server (started through the launcher) that reports
+/// its in-RAM prompt cache (`GET`) or empties it (`DELETE`).
+pub const CONTROL_PATH: &str = "/cranium/prompt-cache";
 
 /// The interpreter a console script runs on: its shebang, else `python` beside it.
 fn python_of(script: &Path) -> Option<PathBuf> {
