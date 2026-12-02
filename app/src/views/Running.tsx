@@ -1,7 +1,9 @@
 import RequestDialog from "../components/RequestDialog";
+import ModelSettingsDialog from "../components/ModelSettingsDialog";
 import { useEffect, useRef, useState } from "react";
-import { Power, ScrollText, X } from "lucide-react";
+import { Power, RotateCw, ScrollText, SlidersHorizontal, X } from "lucide-react";
 import { MemoryInfo, Running as R, StatsSnapshot, api, fmtBytes, fmtDuration, memoryLabel, shortName } from "../api";
+import { useStore } from "../store";
 
 type Activity = StatsSnapshot["inflight"][number];
 
@@ -11,6 +13,29 @@ export default function Running() {
   const [mem, setMem] = useState<MemoryInfo | null>(null);
   const [activity, setActivity] = useState<Activity[]>([]);
   const [openReq, setOpenReq] = useState<number | null>(null);
+  const [settingsFor, setSettingsFor] = useState<string | null>(null);
+  const [reloading, setReloading] = useState<Set<string>>(new Set());
+  const [errors, setErrors] = useState<Record<string, string>>({});
+  const models = useStore((s) => s.models);
+
+  /** Unload and load again with the model's current settings. */
+  const reload = async (m: R) => {
+    if (m.active_requests > 0 && !confirm(`${shortName(m.name)} is answering ${m.active_requests} request(s). Reloading cancels them. Reload anyway?`)) return;
+    setReloading((s) => new Set(s).add(m.name));
+    setErrors(({ [m.name]: _, ...rest }) => rest);
+    try {
+      await api.unload(m.name);
+      await api.load(m.name);
+    } catch (e: any) {
+      setErrors((x) => ({ ...x, [m.name]: e.message }));
+    } finally {
+      setReloading((s) => {
+        const n = new Set(s);
+        n.delete(m.name);
+        return n;
+      });
+    }
+  };
 
   useEffect(() => {
     let alive = true;
@@ -99,11 +124,20 @@ export default function Running() {
                       <ScrollText size={14} /> Logs
                     </button>
                   )}
+                  {m.engine !== "server" && models.some((x) => x.name === m.name) && (
+                    <button className="btn sm" onClick={() => setSettingsFor(m.name)} title="Change load settings (saving can reload the model)">
+                      <SlidersHorizontal size={14} /> Settings
+                    </button>
+                  )}
+                  <button className="btn sm" disabled={reloading.has(m.name)} onClick={() => reload(m)} title="Unload and load again">
+                    {reloading.has(m.name) ? <span className="spinner" /> : <RotateCw size={14} />} Reload
+                  </button>
                   <button className="btn sm" onClick={() => api.unload(m.name).catch(() => {})}>
                     <Power size={14} /> Unload
                   </button>
                 </div>
               </div>
+              {errors[m.name] && <div className="banner err">Reload failed: {errors[m.name]}</div>}
               {m.ctx_reason && <div className="muted small">Context: {m.ctx_reason}</div>}
               {m.vram_full && (
                 <div className="banner warn">
@@ -147,6 +181,9 @@ export default function Running() {
       </div>
       {logsFor && <Logs model={logsFor} onClose={() => setLogsFor(null)} />}
       {openReq !== null && <RequestDialog id={openReq} onClose={() => setOpenReq(null)} />}
+      {settingsFor && models.find((x) => x.name === settingsFor) && (
+        <ModelSettingsDialog model={models.find((x) => x.name === settingsFor)!} onClose={() => setSettingsFor(null)} />
+      )}
     </div>
   );
 }
