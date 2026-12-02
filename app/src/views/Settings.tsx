@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import MlxRuntime from "../components/MlxRuntime";
 import LlamaRuntime from "../components/LlamaRuntime";
-import { CheckCircle2, Cpu, FolderOpen, Gauge, Globe, Package } from "lucide-react";
+import { CheckCircle2, CircleGauge, Cpu, FolderOpen, Globe, Package } from "lucide-react";
 import { Config, EngineInfo, api, fmtBytes, reveal, memoryLabel } from "../api";
 import Sources from "../components/Sources";
 import RemoteAccess from "../components/RemoteAccess";
@@ -9,7 +9,7 @@ import KvCache from "../components/KvCache";
 
 const TABS = [
   { id: "engine", label: "Engine", icon: Cpu },
-  { id: "performance", label: "Performance", icon: Gauge },
+  { id: "performance", label: "Performance", icon: CircleGauge },
   { id: "models", label: "Models", icon: Package },
   { id: "remote", label: "Remote access", icon: Globe },
 ] as const;
