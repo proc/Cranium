@@ -193,7 +193,7 @@ fn image_url(b64: &str) -> String {
 fn convert_message(msg: &Value) -> Value {
     let mut out = msg.as_object().cloned().unwrap_or_default();
     if let Some(images) = out
-        .remove("images")
+        .shift_remove("images")
         .and_then(|v| v.as_array().cloned())
         .filter(|a| !a.is_empty())
     {
@@ -208,7 +208,7 @@ fn convert_message(msg: &Value) -> Value {
         }
         out.insert("content".into(), Value::Array(parts));
     }
-    if let Some(thinking) = out.remove("thinking") {
+    if let Some(thinking) = out.shift_remove("thinking") {
         out.insert("reasoning_content".into(), thinking);
     }
     if let Some(Value::Array(calls)) = out.get_mut("tool_calls") {
@@ -226,7 +226,7 @@ fn convert_message(msg: &Value) -> Value {
             }
         }
     }
-    if let Some(name) = out.remove("tool_name") {
+    if let Some(name) = out.shift_remove("tool_name") {
         out.entry("name").or_insert(name);
     }
     Value::Object(out)

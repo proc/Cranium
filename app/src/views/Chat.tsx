@@ -3,7 +3,7 @@ import { ArrowUp, Brain, ImagePlus, MessageSquarePlus, PanelRight, Search, Squar
 import type { View } from "../App";
 import { api, shortName } from "../api";
 import ModelPicker from "../components/ModelPicker";
-import icon from "../assets/icon.png";
+import logo from "../assets/logo.svg";
 import MessageView from "../components/MessageView";
 import {
   Chat as ChatT,
@@ -52,7 +52,7 @@ export default function Chat({ go }: { go: (v: View) => void }) {
   if (modelsLoaded && models.length === 0) {
     return (
       <div className="empty-hero">
-        <img src={icon} alt="" />
+        <img src={logo} alt="" />
         <h1>Welcome to Cranium</h1>
         <p className="muted">Run open models locally with llama.cpp. Start by downloading one from Hugging Face.</p>
         <button className="btn primary lg" onClick={() => go("discover")}>

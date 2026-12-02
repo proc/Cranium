@@ -9,7 +9,7 @@ use axum::Json;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
 use axum::http::{StatusCode, Uri};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use futures::StreamExt;
 use serde_json::{Value, json};
 
@@ -152,7 +152,7 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
             };
             obj.entry(key.to_string()).or_insert(val.clone());
         }
-        obj.remove("num_ctx");
+        obj.shift_remove("num_ctx");
         obj.insert("model".into(), json!(target.model_id()));
     }
 
@@ -174,6 +174,30 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
     if responses || path.ends_with("/chat/completions") || path.ends_with("/completions") {
         target.add_sampling_defaults(&mut v);
     }
+    // Non-streamed Responses API replies carry no time to first token (and from
+    // llama-server, no `timings` at all), so stream it ourselves and hand the
+    // client the final response object.
+    let collect = responses
+        && !streaming
+        && target
+            .lease()
+            .is_some_and(|l| l.engine == "llama.cpp" || l.engine == "mlx-vlm");
+    if collect && let Some(obj) = v.as_object_mut() {
+        obj.insert("stream".into(), json!(true));
+    }
+    // mlx-lm's whole replies carry no timings at all: stream those too and rebuild
+    // the reply. Not when token probabilities are wanted: mlx-lm doesn't stream them.
+    let chat = path.ends_with("/chat/completions");
+    let collect_mlx = !streaming
+        && (chat || path.ends_with("/v1/completions"))
+        && target.lease().is_some_and(|l| l.engine == "mlx")
+        && v.get("logprobs").is_none_or(|x| x.is_null() || x == &json!(false))
+        && v.get("top_logprobs").is_none_or(|x| x.is_null() || x == &json!(0))
+        && v.get("n").is_none_or(|x| x.is_null() || x == &json!(1));
+    if collect_mlx && let Some(obj) = v.as_object_mut() {
+        obj.insert("stream".into(), json!(true));
+        obj.insert("stream_options".into(), json!({ "include_usage": true }));
+    }
     let rel = path.strip_prefix("/v1").unwrap_or(&path);
     let upstream = target
         .post(&s.http, rel)
@@ -189,6 +213,16 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
         .as_ref()
         .and_then(|c| c.to_str().ok())
         .is_some_and(|c| c.contains("event-stream"));
+    if collect && sse && !failed {
+        let r = collect_response(upstream, &track).await;
+        drop(target);
+        return r;
+    }
+    if collect_mlx && sse && !failed {
+        let r = collect_completion(upstream, &track, chat).await;
+        drop(target);
+        return r;
+    }
     let stream = async_stream::stream! {
         let _target = target;
         let mut body = upstream.bytes_stream();
@@ -225,7 +259,7 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
                         let n = |k: &str| p[k].as_u64().unwrap_or(0);
                         track.progress(n("processed").max(n("cache")), n("total"));
                         if strip_progress && let Some(o) = ev.as_object_mut() {
-                            o.remove("prompt_progress");
+                            o.shift_remove("prompt_progress");
                             line = format!("data: {ev}\n").into_bytes();
                         }
                     }
@@ -259,6 +293,176 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
         resp = resp.header("content-type", ct);
     }
     Ok(resp.body(Body::from_stream(stream)).unwrap())
+}
+
+/// Read an SSE body to its end, handing each JSON `data:` event to `f` and
+/// marking time-to-first-token on the first one with output.
+async fn read_sse(
+    upstream: reqwest::Response,
+    track: &Track,
+    mut f: impl FnMut(Value),
+) -> Result<(), ApiError> {
+    let mut body = upstream.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let mut handle = |line: &[u8]| {
+        let Some(data) = line.strip_prefix(b"data:") else {
+            return;
+        };
+        let Ok(ev) = serde_json::from_slice::<Value>(data.trim_ascii()) else {
+            return; // e.g. `[DONE]`
+        };
+        if carries_token(&ev) {
+            track.chunk();
+        }
+        f(ev);
+    };
+    while let Some(chunk) = body.next().await {
+        let c = chunk.map_err(|e| {
+            track.fail(e.to_string());
+            ApiError(StatusCode::BAD_GATEWAY, e.to_string())
+        })?;
+        buf.extend_from_slice(&c);
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            handle(&line);
+        }
+    }
+    handle(&buf);
+    Ok(())
+}
+
+fn stream_ended_early(track: &Track) -> ApiError {
+    let msg = "the model server's stream ended without a final response".to_string();
+    track.fail(msg.clone());
+    ApiError(StatusCode::BAD_GATEWAY, msg)
+}
+
+/// Read a streamed Responses API reply to its end and return the final response
+/// object, as a non-streamed request would have got it, recording its stats.
+async fn collect_response(upstream: reqwest::Response, track: &Track) -> ApiResult {
+    let mut last: Option<Value> = None;
+    read_sse(upstream, track, |ev| {
+        if ev["response"].is_object()
+            && matches!(
+                ev["type"].as_str(),
+                Some("response.completed" | "response.incomplete" | "response.failed")
+            )
+        {
+            last = Some(ev);
+        }
+    })
+    .await?;
+    let Some(ev) = last else {
+        return Err(stream_ended_early(track));
+    };
+    track.ok(usage_from(&ev.to_string()));
+    let mut resp = ev["response"].clone();
+    if resp["completed_at"].is_null() && resp["status"] == "completed" {
+        resp["completed_at"] = json!(chrono::Utc::now().timestamp());
+    }
+    Ok(Json(resp).into_response())
+}
+
+/// A non-streamed chat/text completion rebuilt from mlx-lm's stream, the way
+/// mlx-lm itself builds one (single choice; tool calls arrive whole).
+#[derive(Default)]
+struct Completion {
+    head: Option<Value>,
+    text: String,
+    reasoning: String,
+    tool_calls: Vec<Value>,
+    finish_reason: Option<Value>,
+    usage: Option<Value>,
+    saw_choice: bool,
+}
+
+impl Completion {
+    fn add(&mut self, ev: Value) {
+        if self.head.is_none() && ev["id"].is_string() {
+            self.head = Some(ev.clone());
+        }
+        if ev["usage"].is_object() {
+            self.usage = Some(ev["usage"].clone());
+        }
+        let Some(c) = ev["choices"].get(0) else {
+            return;
+        };
+        self.saw_choice = true;
+        let d = c.get("delta").unwrap_or(c);
+        if let Some(t) = d["content"].as_str().or(c["text"].as_str()) {
+            self.text.push_str(t);
+        }
+        if let Some(t) = d["reasoning"].as_str() {
+            self.reasoning.push_str(t);
+        }
+        for tc in d["tool_calls"].as_array().into_iter().flatten() {
+            let mut tc = tc.clone();
+            if let Some(o) = tc.as_object_mut() {
+                o.shift_remove("index"); // only streamed tool calls carry one
+            }
+            self.tool_calls.push(tc);
+        }
+        if !c["finish_reason"].is_null() {
+            self.finish_reason = Some(c["finish_reason"].clone());
+        }
+    }
+
+    fn finish(self, chat: bool) -> Option<Value> {
+        let head = self.head?;
+        if !self.saw_choice {
+            return None;
+        }
+        let mut choice = serde_json::Map::new();
+        choice.insert("index".into(), json!(0));
+        choice.insert("finish_reason".into(), self.finish_reason.unwrap_or(Value::Null));
+        if chat {
+            let mut msg = serde_json::Map::new();
+            msg.insert("role".into(), json!("assistant"));
+            msg.insert(
+                "content".into(),
+                if self.text.is_empty() { Value::Null } else { json!(self.text) },
+            );
+            if !self.reasoning.is_empty() {
+                msg.insert("reasoning".into(), json!(self.reasoning));
+            }
+            if !self.tool_calls.is_empty() {
+                msg.insert("tool_calls".into(), json!(self.tool_calls));
+            }
+            choice.insert("message".into(), Value::Object(msg));
+        } else {
+            choice.insert("text".into(), json!(self.text));
+        }
+        let object = match head["object"].as_str() {
+            Some("chat.completion.chunk") => "chat.completion",
+            Some(o) => o,
+            None if chat => "chat.completion",
+            None => "text_completion",
+        };
+        let mut out = serde_json::Map::new();
+        for k in ["id", "system_fingerprint"] {
+            out.insert(k.into(), head[k].clone());
+        }
+        out.insert("object".into(), json!(object));
+        for k in ["model", "created"] {
+            out.insert(k.into(), head[k].clone());
+        }
+        out.insert("choices".into(), json!([choice]));
+        if let Some(u) = self.usage {
+            out.insert("usage".into(), u);
+        }
+        Some(Value::Object(out))
+    }
+}
+
+/// Read mlx-lm's stream for a request the client wanted whole, and answer it whole.
+async fn collect_completion(upstream: reqwest::Response, track: &Track, chat: bool) -> ApiResult {
+    let mut c = Completion::default();
+    read_sse(upstream, track, |ev| c.add(ev)).await?;
+    let Some(resp) = c.finish(chat) else {
+        return Err(stream_ended_early(track));
+    };
+    track.ok(usage_from(&resp.to_string()));
+    Ok(Json(resp).into_response())
 }
 
 /// Does this stream event carry generated output (text, reasoning or a tool call)?
@@ -342,6 +546,45 @@ fn usage_from(text: &str) -> stats::Done {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Requests pass through re-serialized. Key order must survive: chat templates
+    /// print tool definitions as JSON, so reordering them changes the prompt.
+    #[test]
+    fn keeps_key_order() {
+        let s = r#"{"type":"function","function":{"name":"get_weather","description":"d","parameters":{"type":"object","properties":{"city":{"type":"string"}},"required":["city"]}}}"#;
+        assert_eq!(serde_json::from_str::<Value>(s).unwrap().to_string(), s);
+    }
+
+    #[test]
+    fn rebuilds_mlx_lm_completion() {
+        let head = |extra: Value| {
+            let mut v = json!({"id":"chatcmpl-1","system_fingerprint":"fp","object":"chat.completion.chunk","model":"m","created":5});
+            v.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            v
+        };
+        let mut c = Completion::default();
+        c.add(head(json!({"choices":[{"index":0,"finish_reason":null,"delta":{"role":"assistant","reasoning":"Let me "}}]})));
+        c.add(head(json!({"choices":[{"index":0,"finish_reason":null,"delta":{"role":"assistant","reasoning":"think.","content":"Calling"}}]})));
+        c.add(head(json!({"choices":[{"index":0,"finish_reason":null,"delta":{"role":"assistant","tool_calls":[{"function":{"name":"f","arguments":"{}"},"type":"function","id":"t1","index":0}]}}]})));
+        c.add(head(json!({"choices":[{"index":0,"finish_reason":"tool_calls","delta":{"role":"assistant"}}]})));
+        c.add(json!({"id":"chatcmpl-1","object":"chat.completion","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":9,"total_tokens":14}}));
+        let r = c.finish(true).unwrap();
+        assert_eq!(r["object"], "chat.completion");
+        assert_eq!(r["id"], "chatcmpl-1");
+        let m = &r["choices"][0]["message"];
+        assert_eq!(m["content"], "Calling");
+        assert_eq!(m["reasoning"], "Let me think.");
+        assert_eq!(m["tool_calls"], json!([{"function":{"name":"f","arguments":"{}"},"type":"function","id":"t1"}]));
+        assert_eq!(r["choices"][0]["finish_reason"], "tool_calls");
+        assert_eq!(r["usage"]["completion_tokens"], 9);
+
+        let mut t = Completion::default();
+        t.add(json!({"id":"cmpl-2","object":"text_completion","model":"m","created":1,"choices":[{"index":0,"finish_reason":null,"text":"Once"}]}));
+        t.add(json!({"id":"cmpl-2","object":"text_completion","model":"m","created":1,"choices":[{"index":0,"finish_reason":"length","text":" upon"}]}));
+        let r = t.finish(false).unwrap();
+        assert_eq!((r["object"].as_str(), r["choices"][0]["text"].as_str()), (Some("text_completion"), Some("Once upon")));
+        assert!(Completion::default().finish(true).is_none());
+    }
 
     #[test]
     fn token_detection() {

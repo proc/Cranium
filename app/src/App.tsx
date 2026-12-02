@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { Activity, Compass, Download, Gauge, Library, MessageSquare, Settings as SettingsIcon } from "lucide-react";
-import { EngineInfo, api, inTauri, initEngine, openUrl } from "./api";
+import { Activity, Compass, Download, Gauge, Library, LogOut, MessageSquare, Settings as SettingsIcon } from "lucide-react";
+import { EngineInfo, Session, api, auth, inTauri, inWeb, initEngine, openUrl } from "./api";
 import { isActive, loadChats, refreshModels, useStore, watchPulls } from "./store";
 import Chat from "./views/Chat";
 import Models from "./views/Models";
@@ -9,6 +9,7 @@ import Downloads from "./views/Downloads";
 import Running from "./views/Running";
 import Settings from "./views/Settings";
 import Stats from "./views/Stats";
+import Login from "./views/Login";
 
 export type View = "chat" | "models" | "discover" | "downloads" | "running" | "stats" | "settings";
 
@@ -17,6 +18,8 @@ export default function App() {
   const [engine, setEngine] = useState<EngineInfo | null>(null);
   const [fatal, setFatal] = useState<string | null>(null);
   const [llamaMissing, setLlamaMissing] = useState<string | null>(null);
+  // Web UI: null until checked; signed-in users skip straight to the app.
+  const [session, setSession] = useState<Session | null>(null);
   const activePulls = useStore((s) => Object.values(s.pulls).filter(isActive).length);
   const running = useRunningCount(!!engine && !fatal);
 
@@ -35,8 +38,20 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!inWeb) return;
+    const out = () => setSession((s) => (s ? { ...s, authenticated: false } : s));
+    window.addEventListener("cranium:signed-out", out);
+    return () => window.removeEventListener("cranium:signed-out", out);
+  }, []);
+
+  useEffect(() => {
     (async () => {
       try {
+        if (inWeb) {
+          const s = await auth.session();
+          setSession(s);
+          if (!s.authenticated) return;
+        }
         const e = await initEngine();
         setEngine(e);
         if (e.error) {
@@ -53,6 +68,7 @@ export default function App() {
     })();
   }, []);
 
+  if (inWeb && session && !session.authenticated) return <Login configured={session.configured} onDone={() => location.reload()} />;
   if (!engine) return <div className="boot">Starting Cranium…</div>;
 
   const nav: { id: View; icon: React.ReactNode; label: string; badge?: number }[] = [
@@ -66,7 +82,7 @@ export default function App() {
 
   return (
     <div className="app">
-      <nav className="rail" data-tauri-drag-region>
+      <nav className={`rail ${inWeb ? "web" : ""}`} data-tauri-drag-region>
         <div className="rail-spacer" data-tauri-drag-region />
         {nav.map((n) => (
           <button key={n.id} className={`rail-btn ${view === n.id ? "on" : ""}`} onClick={() => setView(n.id)} title={n.label}>
@@ -80,6 +96,12 @@ export default function App() {
           <SettingsIcon size={19} />
           <span>Settings</span>
         </button>
+        {inWeb && (
+          <button className="rail-btn" onClick={auth.logout} title="Sign out">
+            <LogOut size={19} />
+            <span>Sign out</span>
+          </button>
+        )}
       </nav>
       <main className="main">
         {fatal ? (

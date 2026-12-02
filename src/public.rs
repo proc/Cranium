@@ -59,6 +59,9 @@ pub struct PublicCfg {
     pub rate_limit_per_min: u32,
     pub max_concurrent_per_key: u32,
     pub keys: Vec<ApiKey>,
+    /// Argon2 hash of the web UI password; `None` = web sign-in disabled.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub web_password_hash: Option<String>,
 }
 
 impl Default for PublicCfg {
@@ -79,6 +82,7 @@ impl Default for PublicCfg {
             rate_limit_per_min: 60,
             max_concurrent_per_key: 4,
             keys: vec![],
+            web_password_hash: None,
         }
     }
 }
@@ -335,6 +339,8 @@ struct Running {
 #[derive(Default)]
 pub struct PublicService {
     pub limiter: Arc<Limiter>,
+    /// Signed-in web UI sessions.
+    pub sessions: crate::web::Sessions,
     status: Arc<Mutex<Status>>,
     running: tokio::sync::Mutex<Option<Running>>,
     applied: Mutex<Option<Value>>,
@@ -419,7 +425,7 @@ impl PublicService {
             tasks: vec![],
             upnp: None,
         };
-        let app = router(state.clone());
+        let app = crate::web::router(state.clone());
 
         if p.mode == "dyndns" {
             self.start_dyndns(app, p, &mut run).await?;

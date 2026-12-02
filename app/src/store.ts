@@ -139,7 +139,7 @@ function persist() {
     const data = JSON.stringify(state.chats);
     try {
       if (inTauri) await invoke("save_chats", { data });
-      else localSet("cranium.chats", data);
+      else await api.saveChats(data);
     } catch (e) {
       console.error("saving chats failed", e);
     }
@@ -149,7 +149,7 @@ function persist() {
 export async function loadChats() {
   let raw = "[]";
   try {
-    raw = inTauri ? await invoke<string>("load_chats") : (localGet("cranium.chats") ?? "[]");
+    raw = inTauri ? await invoke<string>("load_chats") : JSON.stringify(await api.loadChats());
   } catch (e) {
     console.error(e);
   }

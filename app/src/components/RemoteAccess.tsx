@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
-import { AlertTriangle, Check, Copy, ExternalLink, Globe, KeyRound, Plus, Trash2 } from "lucide-react";
-import { Config, PublicCfg, PublicInfo, api } from "../api";
+import { AlertTriangle, Check, Copy, ExternalLink, Globe, KeyRound, Lock, Plus, Trash2 } from "lucide-react";
+import { Config, PublicCfg, PublicInfo, api, inWeb } from "../api";
 
 const MODES: { id: PublicCfg["mode"]; name: string; blurb: string }[] = [
   { id: "tailscale", name: "Tailscale Funnel", blurb: "Stable https://<machine>.ts.net address. No router setup, works behind any network." },
@@ -88,8 +88,8 @@ export default function RemoteAccess() {
         </label>
       </div>
       <p className="muted small">
-        Serve the chat & embeddings API to the internet. Only inference endpoints are exposed — never model management or settings — and every request
-        needs an API key. The app itself keeps working locally without keys.
+        Serve Cranium to the internet. API clients get only the chat & embeddings endpoints, and every request needs an API key. With a web password
+        set, you can also open the full Cranium app in any browser at the same address. The app itself keeps working locally without either.
       </p>
 
       {/* status */}
@@ -231,6 +231,9 @@ export default function RemoteAccess() {
         </div>
       )}
 
+      {/* web sign-in */}
+      <WebAccess info={info} url={url} onChange={() => api.publicInfo().then(setInfo)} />
+
       {/* keys */}
       <h4 className="sub row gap4">
         <KeyRound size={13} /> API keys
@@ -273,6 +276,75 @@ export default function RemoteAccess() {
       </div>
       {error && <div className="banner err">{error}</div>}
     </section>
+  );
+}
+
+/** Password for opening the full app in a browser at the remote-access address. */
+function WebAccess({ info, url, onChange }: { info: PublicInfo; url: string; onChange: () => void }) {
+  const [editing, setEditing] = useState(false);
+  const [pw, setPw] = useState("");
+  const [pw2, setPw2] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const set = info.web_password_set;
+
+  const save = async (password: string | null) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await api.setWebPassword(password);
+      setEditing(false);
+      setPw("");
+      setPw2("");
+      onChange();
+      // Changing the password signs every browser out, this one included.
+      if (inWeb) location.reload();
+    } catch (e: any) {
+      setError(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const mismatch = pw2.length > 0 && pw !== pw2;
+
+  return (
+    <>
+      <h4 className="sub row gap4">
+        <Lock size={13} /> Web access
+      </h4>
+      {set ? (
+        <div className="small muted">
+          Password set. {url ? <>Open <a href={url} target="_blank" rel="noreferrer">{url}</a> in a browser and sign in.</> : "Turn on remote access to sign in from a browser."}
+        </div>
+      ) : (
+        <div className="muted small">No password — the web app is off and only API keys work. Set a password to sign in from a browser.</div>
+      )}
+      {editing ? (
+        <div className="row gap">
+          <input className="grow" type="password" autoComplete="new-password" placeholder="New password (8+ characters)" value={pw} onChange={(e) => setPw(e.target.value)} />
+          <input className="grow" type="password" autoComplete="new-password" placeholder="Repeat it" value={pw2} onChange={(e) => setPw2(e.target.value)} onKeyDown={(e) => e.key === "Enter" && pw.length >= 8 && pw === pw2 && save(pw)} />
+          <button className="btn ghost sm" onClick={() => (setEditing(false), setPw(""), setPw2(""), setError(null))}>
+            Cancel
+          </button>
+          <button className="btn primary sm" disabled={busy || pw.length < 8 || pw !== pw2} onClick={() => save(pw)}>
+            Save
+          </button>
+        </div>
+      ) : (
+        <div className="row gap">
+          <button className="btn sm" onClick={() => setEditing(true)}>
+            {set ? "Change password" : "Set password"}
+          </button>
+          {set && (
+            <button className="btn ghost sm" disabled={busy} onClick={() => confirm("Turn off web sign-in? Every browser will be signed out.") && save(null)}>
+              Turn off web access
+            </button>
+          )}
+        </div>
+      )}
+      {mismatch && <div className="small err">The passwords don't match.</div>}
+      {error && <div className="banner err">{error}</div>}
+    </>
   );
 }
 

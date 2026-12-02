@@ -67,7 +67,9 @@ pub fn openai_routes() -> Router<Arc<AppState>> {
         .route("/v1/rerank", post(openai::proxy))
 }
 
-pub fn router(state: Arc<AppState>) -> Router {
+/// Every route of the local API, without listener-specific layers (also
+/// served to signed-in browsers on the remote-access listener).
+pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
         .route("/", get(|| async { "Cranium is running" }))
         .route("/api/version", get(version))
@@ -109,6 +111,12 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/api/stats", get(stats_snapshot))
         .route("/api/stats/reset", post(stats_reset))
         .route("/metrics", get(metrics))
+        .route("/api/chats", get(chats_load).put(chats_save))
+        .route("/api/public/password", post(set_password))
+}
+
+pub fn router(state: Arc<AppState>) -> Router {
+    routes()
         .layer(axum::extract::DefaultBodyLimit::max(256 << 20))
         .layer(tower_http::cors::CorsLayer::very_permissive())
         .with_state(state)
@@ -910,6 +918,9 @@ async fn get_config(State(s): S) -> ApiResult<Json<Value>> {
             v["public"][k] = json!("********");
         }
     }
+    if let Some(p) = v["public"].as_object_mut() {
+        p.remove("web_password_hash");
+    }
     if let Some(keys) = v["public"]["keys"].as_array_mut() {
         for k in keys {
             if let Some(o) = k.as_object_mut() {
@@ -987,11 +998,12 @@ async fn put_config(State(s): S, Body(mut v): Body<Value>) -> ApiResult<Json<Val
                 _ => {}
             }
         }
-        // Keys are only changed through /api/public/keys.
+        // Keys are only changed through /api/public/keys, the password through /api/public/password.
         p.insert(
             "keys".into(),
             serde_json::to_value(&old.public.keys).unwrap_or_default(),
         );
+        p.insert("web_password_hash".into(), json!(old.public.web_password_hash));
     }
     let mut cfg: Config =
         serde_json::from_value(v).map_err(|e| ApiError::bad(format!("invalid config: {e}")))?;
@@ -1147,6 +1159,7 @@ async fn public_status(State(s): S) -> Json<Value> {
         "status": s.public.status(),
         "port": live.public.port,
         "keys": keys,
+        "web_password_set": live.public.web_password_hash.is_some(),
         "tailscale": crate::config::which("tailscale").is_some(),
         "cloudflared": crate::config::which("cloudflared").is_some(),
     }))
@@ -1187,6 +1200,71 @@ async fn delete_key(
     cfg.save()?;
     *s.live.write().unwrap() = cfg;
     Ok(Json(json!({ "status": "revoked" })))
+}
+
+#[derive(Deserialize)]
+struct PasswordReq {
+    /// Empty or missing turns web sign-in off.
+    #[serde(default)]
+    password: Option<String>,
+}
+
+/// Set or remove the web UI password. Either way, every browser is signed out.
+async fn set_password(State(s): S, Body(req): Body<PasswordReq>) -> ApiResult<Json<Value>> {
+    let pw = req.password.unwrap_or_default();
+    let hash = if pw.is_empty() {
+        None
+    } else {
+        if pw.chars().count() < crate::web::MIN_PASSWORD_LEN {
+            return Err(ApiError::bad(format!(
+                "use at least {} characters",
+                crate::web::MIN_PASSWORD_LEN
+            )));
+        }
+        Some(
+            tokio::task::spawn_blocking(move || crate::web::hash_password(&pw))
+                .await
+                .map_err(|e| anyhow::anyhow!(e))??,
+        )
+    };
+    let mut cfg = s.live.read().unwrap().clone();
+    cfg.public.web_password_hash = hash;
+    cfg.save()?;
+    let set = cfg.public.web_password_hash.is_some();
+    *s.live.write().unwrap() = cfg;
+    s.public.sessions.clear();
+    Ok(Json(json!({ "web_password_set": set })))
+}
+
+// ---------- chats (the web UI's storage; the desktop app reads the same file) ----------
+
+fn chats_path() -> std::path::PathBuf {
+    crate::config::home().join("chats.json")
+}
+
+async fn chats_load() -> ApiResult {
+    let body = match tokio::fs::read_to_string(chats_path()).await {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => "[]".into(),
+        Err(e) => return Err(anyhow::Error::from(e).into()),
+    };
+    Ok(Response::builder()
+        .header("content-type", "application/json")
+        .body(AxBody::from(body))
+        .unwrap())
+}
+
+async fn chats_save(body: bytes::Bytes) -> ApiResult<Json<Value>> {
+    serde_json::from_slice::<Vec<Value>>(&body)
+        .map_err(|e| ApiError::bad(format!("chats must be a JSON array: {e}")))?;
+    let p = chats_path();
+    let tmp = p.with_extension("json.tmp");
+    tokio::fs::create_dir_all(p.parent().unwrap())
+        .await
+        .map_err(anyhow::Error::from)?;
+    tokio::fs::write(&tmp, &body).await.map_err(anyhow::Error::from)?;
+    tokio::fs::rename(tmp, p).await.map_err(anyhow::Error::from)?;
+    Ok(Json(json!({ "status": "saved" })))
 }
 
 // ---------- per-model settings ----------

@@ -3,6 +3,8 @@
 import { invoke } from "@tauri-apps/api/core";
 
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+/** Served by the engine to a browser (remote access), behind a password sign-in. */
+export const inWeb = !inTauri && !import.meta.env.DEV;
 
 export type EngineInfo = { url: string; embedded: boolean; error: string | null; version: string };
 
@@ -12,6 +14,9 @@ let engine: EngineInfo | null = null;
 export async function initEngine(): Promise<EngineInfo> {
   if (inTauri) {
     engine = await invoke<EngineInfo>("engine_info");
+  } else if (inWeb) {
+    const s = await auth.session();
+    engine = { url: location.origin, embedded: false, error: null, version: s.version };
   } else {
     // Browser (dev) mode: `?engine=http://127.0.0.1:PORT` points at another engine.
     const override = new URLSearchParams(location.search).get("engine");
@@ -23,6 +28,26 @@ export async function initEngine(): Promise<EngineInfo> {
 }
 
 export const engineInfo = () => engine;
+
+export type Session = { configured: boolean; authenticated: boolean; version: string };
+
+/** Web sign-in (only meaningful in the browser). */
+export const auth = {
+  session: async (): Promise<Session> => (await fetch("/auth/session")).json(),
+  login: async (password: string) => {
+    const r = await fetch("/auth/login", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ password }) });
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error ?? `${r.status} ${r.statusText}`);
+  },
+  logout: async () => {
+    await fetch("/auth/logout", { method: "POST" });
+    location.reload();
+  },
+};
+
+/** The browser's session ended (expired, or the password changed): show the sign-in page. */
+function checkSignedOut(r: Response) {
+  if (inWeb && r.status === 401) window.dispatchEvent(new Event("cranium:signed-out"));
+}
 
 export type Details = {
   family: string;
@@ -135,6 +160,7 @@ export type PublicInfo = {
   keys: { id: string; name: string; prefix: string; created_at: string }[];
   tailscale: boolean;
   cloudflared: boolean;
+  web_password_set: boolean;
 };
 
 export type LoadSettings = {
@@ -334,10 +360,11 @@ async function req<T>(method: string, path: string, body?: unknown, signal?: Abo
     signal,
   });
   if (!r.ok) {
+    checkSignedOut(r);
     let msg = `${r.status} ${r.statusText}`;
     try {
       const j = await r.json();
-      if (j.error) msg = j.error;
+      if (j.error) msg = typeof j.error === "string" ? j.error : (j.error.message ?? msg);
     } catch {}
     throw new Error(msg);
   }
@@ -379,6 +406,7 @@ async function stream(path: string, body: unknown, signal?: AbortSignal) {
     signal,
   });
   if (!r.ok) {
+    checkSignedOut(r);
     let msg = `${r.status} ${r.statusText}`;
     try {
       const j = await r.json();
@@ -429,6 +457,13 @@ export const api = {
   previewPlan: (model: string, num_ctx: number | null, load: LoadSettings) =>
     req<PlanPreview>("POST", "/api/models/plan", { model, num_ctx, load }),
   publicInfo: () => req<PublicInfo>("GET", "/api/public"),
+  setWebPassword: (password: string | null) => req<{ web_password_set: boolean }>("POST", "/api/public/password", { password }),
+  loadChats: () => req<unknown[]>("GET", "/api/chats"),
+  saveChats: (data: string) =>
+    fetch(base + "/api/chats", { method: "PUT", headers: { "content-type": "application/json" }, body: data }).then((r) => {
+      checkSignedOut(r);
+      if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
+    }),
   createKey: (name: string) => req<{ id: string; name: string; prefix: string; key: string }>("POST", "/api/public/keys", { name }),
   deleteKey: (id: string) => req("DELETE", `/api/public/keys/${id}`),
   pull: (model: string, signal?: AbortSignal) => stream("/api/pull", { model }, signal),

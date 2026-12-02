@@ -5,6 +5,7 @@ edition = "2024"
 
 [dependencies]
 anyhow = "1.0.105"
+argon2 = "0.5"
 async-stream = "0.3.6"
 axum = { version = "0.8.9", features = ["macros"] }
 axum-server = "0.8"
@@ -20,12 +21,14 @@ igd-next = { version = "0.18", features = ["aio_tokio"] }
 indicatif = "0.18.6"
 rustyline = "19.0.0"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = { version = "1.0.154", features = ["preserve_order"] }
 sha2 = "0.11.2"
 tar = "0.4.46"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = "0.1.19"
 tokio-util = { version = "0.7.20", features = ["io"] }
+rust-embed = { version = "8", optional = true, features = ["mime-guess"] }
+tower = { version = "0.5", features = ["util"] }
 tower-http = { version = "0.7.1", features = ["cors"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
@@ -40,6 +43,10 @@ reqwest = { version = "0.13.5", default-features = false, features = ["json", "s
 [target.'cfg(windows)'.dependencies]
 rustls-acme = { version = "0.15", default-features = false, features = ["axum", "tokio", "ring", "tls12", "webpki-roots"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["json", "stream", "native-tls", "http2", "query"] }
+
+[features]
+# Serve the desktop app's web UI (app/dist) on the remote-access listener.
+web-ui = ["dep:rust-embed"]
 
 [lib]
 name = "cranium"

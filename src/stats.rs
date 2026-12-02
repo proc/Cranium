@@ -169,6 +169,14 @@ pub struct Done {
     pub gen_ms: Option<f64>,
 }
 
+/// Time to first token for a reply that wasn't streamed, from the backend's own
+/// generation time: everything before generation (load, queue, prompt) plus one
+/// token's worth of generating.
+fn ttft_from_timings(duration_ms: f64, gen_ms: Option<f64>, gen_tokens: u64) -> Option<f64> {
+    let g = gen_ms.filter(|ms| *ms > 0.0 && gen_tokens > 0)?;
+    Some((duration_ms - g + g / gen_tokens as f64).max(0.0))
+}
+
 impl Stats {
     pub fn track(self: &Arc<Self>, model: &str, endpoint: &str) -> Track {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
@@ -199,9 +207,11 @@ impl Stats {
             return;
         };
         let now = Instant::now();
+        let duration_ms = (now - live.started).as_secs_f64() * 1e3;
         let ttft_ms = live
             .first_token
-            .map(|t| (t - live.started).as_secs_f64() * 1e3);
+            .map(|t| (t - live.started).as_secs_f64() * 1e3)
+            .or_else(|| ttft_from_timings(duration_ms, done.gen_ms, done.gen_tokens));
         // Prefer the backend's own generation time; else measure from first token.
         let gen_ms = done
             .gen_ms
@@ -220,7 +230,7 @@ impl Stats {
             endpoint: live.endpoint,
             status,
             started_at: live.started_at,
-            duration_ms: (now - live.started).as_secs_f64() * 1e3,
+            duration_ms,
             ttft_ms,
             prompt_tokens: done.prompt_tokens,
             gen_tokens,
@@ -574,5 +584,19 @@ mod tests {
         assert!(
             prometheus(&snap, &[]).contains("cranium_requests_total{model=\"m\",status=\"ok\"} 1")
         );
+    }
+}
+
+#[cfg(test)]
+mod ttft_tests {
+    use super::ttft_from_timings;
+
+    #[test]
+    fn derives_ttft_from_generation_time() {
+        // 1000 ms in all, 600 ms generating 10 tokens: 400 ms before, + 60 ms first token.
+        assert_eq!(ttft_from_timings(1000.0, Some(600.0), 10), Some(460.0));
+        assert_eq!(ttft_from_timings(1000.0, None, 10), None);
+        assert_eq!(ttft_from_timings(1000.0, Some(600.0), 0), None);
+        assert_eq!(ttft_from_timings(100.0, Some(600.0), 1), Some(100.0));
     }
 }

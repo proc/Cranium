@@ -6,7 +6,9 @@
 use cranium::config::Config;
 use serde::Serialize;
 use std::sync::Mutex;
-use tauri::{Manager, RunEvent};
+use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, RunEvent, WindowEvent};
 
 struct Engine {
     url: String,
@@ -131,6 +133,55 @@ async fn boot() -> Engine {
     }
 }
 
+/// Bring the main window back from the tray.
+fn show_main(app: &AppHandle) {
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Regular);
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+/// Hide the main window to the tray; the engine keeps running.
+fn hide_main(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.hide();
+    }
+    // No Dock icon while only the tray icon is showing.
+    #[cfg(target_os = "macos")]
+    let _ = app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+}
+
+fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
+    let show = MenuItem::with_id(app, "show", "Show Cranium", true, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Cranium", true, None::<&str>)?;
+    let menu = Menu::with_items(app, &[&show, &PredefinedMenuItem::separator(app)?, &quit])?;
+    TrayIconBuilder::with_id("main")
+        .icon(tauri::image::Image::from_bytes(include_bytes!("../icons/tray.png"))?)
+        .tooltip("Cranium")
+        .menu(&menu)
+        .show_menu_on_left_click(false)
+        .on_menu_event(|app, e| match e.id().as_ref() {
+            "show" => show_main(app),
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .on_tray_icon_event(|tray, e| {
+            if let TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
+            } = e
+            {
+                show_main(tray.app_handle());
+            }
+        })
+        .build(app)?;
+    Ok(())
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -143,7 +194,19 @@ fn main() {
         .setup(|app| {
             let engine = tauri::async_runtime::block_on(boot());
             app.manage(engine);
+            setup_tray(app)?;
             Ok(())
+        })
+        // Closing or minimizing the window sends Cranium to the tray; quit from the tray menu.
+        .on_window_event(|w, e| match e {
+            WindowEvent::CloseRequested { api, .. } => {
+                api.prevent_close();
+                hide_main(w.app_handle());
+            }
+            WindowEvent::Resized(_) if w.is_minimized().unwrap_or(false) => {
+                hide_main(w.app_handle());
+            }
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             engine_info,
@@ -155,12 +218,16 @@ fn main() {
         .build(tauri::generate_context!())
         .expect("error while building Cranium");
 
-    app.run(|handle, event| {
-        if let RunEvent::Exit = event {
+    app.run(|handle, event| match event {
+        RunEvent::Exit => {
             // Unload every model so no llama-server processes are left behind.
             if let Some(server) = handle.state::<Engine>().server.lock().unwrap().take() {
                 tauri::async_runtime::block_on(server.stop());
             }
         }
+        // Clicking the Dock icon (macOS) brings the window back.
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => show_main(handle),
+        _ => {}
     });
 }

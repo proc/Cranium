@@ -17,3 +17,4 @@ pub mod runner;
 pub mod sources;
 pub mod stats;
 pub mod store;
+pub mod web;

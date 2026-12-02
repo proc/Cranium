@@ -250,21 +250,36 @@ pub fn sampling_args(model_dir: &Path) -> Vec<String> {
         .collect()
 }
 
-/// The model's sampling defaults (its `generation_config.json`, else 0.7 / 0.95), as
-/// OpenAI request fields. mlx-lm takes them as flags; mlx-vlm has none, so they go in
-/// each request (its own default is greedy, temperature 0).
+/// The model's sampling defaults from its `generation_config.json`, as OpenAI request
+/// fields. mlx-lm takes them as flags; mlx-vlm has none, so they go in each request.
+///
+/// Only what the model sets is used; anything it leaves out keeps the Hugging Face
+/// default (no top-p or top-k filtering), as mlx-lm and mlx-vlm themselves do:
+/// - `do_sample: false` → greedy (temperature 0).
+/// - Any sampling setting → its values, with temperature 1.0 if it names none.
+/// - No sampling settings at all → 0.7 / 0.95, rather than both runtimes' greedy
+///   default, which gives the same reply to the same prompt every time.
 pub fn sampling_defaults(model_dir: &Path) -> Vec<(&'static str, serde_json::Value)> {
+    use serde_json::json;
     let gc: serde_json::Value = std::fs::read_to_string(model_dir.join("generation_config.json"))
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
-    let num = |k: &str, d: f64| gc[k].as_f64().unwrap_or(d);
-    let mut out = vec![
-        ("temperature", serde_json::json!(num("temperature", 0.7))),
-        ("top_p", serde_json::json!(num("top_p", 0.95))),
-    ];
-    if let Some(k) = gc["top_k"].as_u64() {
-        out.push(("top_k", serde_json::json!(k)));
+    if gc["do_sample"] == json!(false) {
+        return vec![("temperature", json!(0.0))];
+    }
+    let temp = gc["temperature"].as_f64();
+    let top_p = gc["top_p"].as_f64();
+    let top_k = gc["top_k"].as_u64();
+    if temp.is_none() && top_p.is_none() && top_k.is_none() && gc["do_sample"] != json!(true) {
+        return vec![("temperature", json!(0.7)), ("top_p", json!(0.95))];
+    }
+    let mut out = vec![("temperature", json!(temp.unwrap_or(1.0)))];
+    if let Some(p) = top_p {
+        out.push(("top_p", json!(p)));
+    }
+    if let Some(k) = top_k {
+        out.push(("top_k", json!(k)));
     }
     out
 }
@@ -291,12 +306,21 @@ mod sampling_tests {
     fn defaults_from_generation_config() {
         let dir = std::env::temp_dir().join(format!("cranium-gc-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let d = sampling_defaults(&dir);
-        assert_eq!(d, vec![("temperature", serde_json::json!(0.7)), ("top_p", serde_json::json!(0.95))]);
-        std::fs::write(dir.join("generation_config.json"), r#"{"temperature":1.0,"top_p":0.8,"top_k":20}"#).unwrap();
-        let d = sampling_defaults(&dir);
-        assert_eq!(d[0].1, serde_json::json!(1.0));
-        assert_eq!(d[2], ("top_k", serde_json::json!(20)));
+        use serde_json::json;
+        let gc = |s: &str| {
+            std::fs::write(dir.join("generation_config.json"), s).unwrap();
+            sampling_defaults(&dir)
+        };
+        // No generation_config.json, or one without sampling settings: the fallback.
+        let fallback = vec![("temperature", json!(0.7)), ("top_p", json!(0.95))];
+        assert_eq!(sampling_defaults(&dir), fallback);
+        assert_eq!(gc(r#"{"eos_token_id":2}"#), fallback);
+        // Only what the model sets (Inkling: temperature alone, top_p left unfiltered).
+        assert_eq!(gc(r#"{"do_sample":true,"temperature":1.0}"#), vec![("temperature", json!(1.0))]);
+        assert_eq!(gc(r#"{"do_sample":true}"#), vec![("temperature", json!(1.0))]);
+        assert_eq!(gc(r#"{"top_k":20}"#), vec![("temperature", json!(1.0)), ("top_k", json!(20))]);
+        assert_eq!(gc(r#"{"do_sample":false,"temperature":0.6}"#), vec![("temperature", json!(0.0))]);
+        gc(r#"{"temperature":1.0,"top_p":0.8,"top_k":20}"#);
         assert_eq!(sampling_args(&dir), ["--temp", "1.0", "--top-p", "0.8", "--top-k", "20"]);
         let _ = std::fs::remove_dir_all(&dir);
     }
