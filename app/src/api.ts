@@ -115,6 +115,8 @@ export type ShowInfo = {
 };
 
 export type Running = {
+  /** GPU memory filled up after it loaded; it may spill into system RAM until reloaded. */
+  vram_full?: boolean;
   name: string;
   state?: "loading" | "ready";
   engine?: string;
@@ -239,6 +241,19 @@ export type StatsSnapshot = {
   timeline: { t: number; requests: number; errors: number; prompt_tokens: number; gen_tokens: number; gen_ms: number }[];
   bucket_secs: number;
   recent: { id: number; model: string; client?: string; endpoint: string; status: "ok" | "error" | "cancelled"; started_at: string; duration_ms: number; ttft_ms: number | null; prompt_tokens: number; gen_tokens: number; tok_per_sec: number | null; error?: string }[];
+};
+
+/** A request's prompt (as sent to the model) and the reply so far. */
+export type RequestContents = {
+  id: number;
+  model: string;
+  endpoint: string;
+  live: boolean;
+  request: unknown;
+  content: string;
+  reasoning: string;
+  tool_calls: unknown[];
+  truncated: boolean;
 };
 
 export type MemoryInfo = {
@@ -452,6 +467,7 @@ export const api = {
   llamaRemove: (id: string) => req("DELETE", `/api/runtime/llama/${id}`),
   stats: () => req<StatsSnapshot>("GET", "/api/stats?recent=40"),
   resetStats: () => req("POST", "/api/stats/reset"),
+  requestContents: (id: number) => req<RequestContents>("GET", `/api/stats/requests/${id}`),
   saveModelSettings: (model: string, p: ModelParams) =>
     req<{ params: ModelParams; plan: Plan | null; loaded: boolean }>("POST", "/api/models/settings", { model, ...p }),
   previewPlan: (model: string, num_ctx: number | null, load: LoadSettings) =>

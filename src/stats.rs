@@ -7,6 +7,7 @@
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
+use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,6 +19,10 @@ tokio::task_local! {
 }
 
 const RECENT: usize = 200;
+/// Finished requests whose contents (prompt and reply) are kept.
+const KEEP_CONTENTS: usize = 50;
+/// Longest single string kept from a request or reply.
+const MAX_TEXT: usize = 256 * 1024;
 const BUCKET_SECS: i64 = 10;
 /// One hour of 10-second buckets.
 const BUCKETS: usize = 360;
@@ -132,11 +137,78 @@ struct Live {
     phase: &'static str,
     /// (processed, total) prompt tokens.
     progress: Option<(u64, u64)>,
+    /// The model's parallel slots; `None` when unknown (remote server).
+    slots: Option<u32>,
+}
+
+/// What a request asked and what the model has answered so far.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Contents {
+    /// The request as sent to the model (images replaced by placeholders).
+    pub request: Option<Value>,
+    pub content: String,
+    pub reasoning: String,
+    pub tool_calls: Vec<Value>,
+    /// Some text was cut to keep memory bounded.
+    pub truncated: bool,
+}
+
+impl Contents {
+    fn push(&mut self, content: &str, reasoning: &str) {
+        for (dst, src) in [(&mut self.content, content), (&mut self.reasoning, reasoning)] {
+            if dst.len() + src.len() <= MAX_TEXT {
+                dst.push_str(src);
+            } else if !src.is_empty() {
+                self.truncated = true;
+            }
+        }
+    }
+}
+
+/// Drop image data and cut very long strings so a request stays small.
+fn slim(v: &mut Value, truncated: &mut bool) {
+    match v {
+        Value::String(s) if s.len() > 4096 && (s.starts_with("data:") || looks_base64(s)) => {
+            let kind = if s.starts_with("data:image") || !s.starts_with("data:") { "image" } else { "file" };
+            *s = format!("[{kind} · {} KB]", s.len() * 3 / 4 / 1024);
+        }
+        Value::String(s) if s.len() > MAX_TEXT => {
+            let mut cut = MAX_TEXT;
+            while !s.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            let rest = s.len() - cut;
+            s.truncate(cut);
+            s.push_str(&format!("… [{rest} more bytes]"));
+            *truncated = true;
+        }
+        Value::Array(a) => a.iter_mut().for_each(|x| slim(x, truncated)),
+        Value::Object(o) => o.values_mut().for_each(|x| slim(x, truncated)),
+        _ => {}
+    }
+}
+
+fn looks_base64(s: &str) -> bool {
+    s.bytes().take(512).all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/' || b == b'=')
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct RequestContents {
+    pub id: u64,
+    pub model: String,
+    pub endpoint: String,
+    /// Still running (the reply may grow).
+    pub live: bool,
+    #[serde(flatten)]
+    pub contents: Contents,
 }
 
 #[derive(Default)]
 struct Inner {
     live: HashMap<u64, Live>,
+    contents: HashMap<u64, Contents>,
+    /// Finished requests with contents, oldest first.
+    kept: VecDeque<u64>,
     totals: Counters,
     models: HashMap<String, Counters>,
     endpoints: HashMap<String, Counters>,
@@ -177,7 +249,30 @@ fn ttft_from_timings(duration_ms: f64, gen_ms: Option<f64>, gen_tokens: u64) -> 
     Some((duration_ms - g + g / gen_tokens as f64).max(0.0))
 }
 
+/// Are all of `l`'s model's slots held by requests that reached it first?
+fn waiting_for_slot(live: &HashMap<u64, Live>, l: &Live) -> bool {
+    let Some(slots) = l.slots else {
+        return false;
+    };
+    let ahead = live
+        .values()
+        .filter(|o| o.model == l.model && o.phase != "loading" && o.started < l.started)
+        .count();
+    ahead >= slots as usize
+}
+
 impl Stats {
+    /// A request's prompt and reply, while it runs and for a while after.
+    pub fn contents(&self, id: u64) -> Option<RequestContents> {
+        let g = self.inner.lock().unwrap();
+        let c = g.contents.get(&id)?.clone();
+        if let Some(l) = g.live.get(&id) {
+            return Some(RequestContents { id, model: l.model.clone(), endpoint: l.endpoint.clone(), live: true, contents: c });
+        }
+        let r = g.recent.iter().find(|r| r.id == id)?;
+        Some(RequestContents { id, model: r.model.clone(), endpoint: r.endpoint.clone(), live: false, contents: c })
+    }
+
     pub fn track(self: &Arc<Self>, model: &str, endpoint: &str) -> Track {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.inner.lock().unwrap().live.insert(
@@ -192,6 +287,7 @@ impl Stats {
                 chunks: 0,
                 phase: "loading",
                 progress: None,
+                slots: None,
             },
         );
         Track(Arc::new(TrackInner {
@@ -206,6 +302,13 @@ impl Stats {
         let Some(live) = g.live.remove(&id) else {
             return;
         };
+        if g.contents.contains_key(&id) {
+            g.kept.push_back(id);
+            while g.kept.len() > KEEP_CONTENTS {
+                let old = g.kept.pop_front().unwrap();
+                g.contents.remove(&old);
+            }
+        }
         let now = Instant::now();
         let duration_ms = (now - live.started).as_secs_f64() * 1e3;
         let ttft_ms = live
@@ -266,8 +369,11 @@ impl Stats {
     pub fn reset(&self) {
         let mut g = self.inner.lock().unwrap();
         let live = std::mem::take(&mut g.live);
+        let mut contents = std::mem::take(&mut g.contents);
+        contents.retain(|id, _| live.contains_key(id));
         *g = Inner {
             live,
+            contents,
             ..Default::default()
         };
     }
@@ -280,16 +386,22 @@ impl Stats {
                 .iter()
                 .map(|(id, l)| {
                     let gen_s = l.first_token.map(|t| (now - t).as_secs_f64());
+                    // Non-streaming requests report nothing until they finish,
+                        // so "queued" is only true when every slot is taken by
+                        // a request that got to the model earlier.
+                        let phase = if l.first_token.is_some() {
+                            "generating"
+                        } else if l.phase == "queued" && !waiting_for_slot(&g.live, l) {
+                            "processing"
+                        } else {
+                            l.phase
+                        };
                     InFlight {
                         id: *id,
                         model: l.model.clone(),
                         client: l.client.clone(),
                         endpoint: l.endpoint.clone(),
-                        phase: if l.first_token.is_some() {
-                            "generating"
-                        } else {
-                            l.phase
-                        },
+                        phase,
                         progress_pct: l.progress.filter(|_| l.first_token.is_none()).map(
                             |(p, t)| {
                                 if t > 0 {
@@ -421,11 +533,49 @@ impl Track {
         }
     }
 
-    /// The model is loaded; the request waits for a slot / prompt processing.
-    pub fn queued(&self) {
+    /// The model is loaded and the request has been handed to it. It's
+    /// shown as waiting for a slot only while more requests are ahead of it
+    /// than the model has `slots` (see `snapshot`).
+    pub fn queued(&self, slots: Option<u32>) {
         if let Some(l) = self.0.stats.inner.lock().unwrap().live.get_mut(&self.0.id) {
             l.phase = "queued";
+            l.slots = slots;
         }
+    }
+
+    /// The request body as it goes to the model.
+    pub fn request(&self, body: &Value) {
+        let mut body = body.clone();
+        let mut truncated = false;
+        slim(&mut body, &mut truncated);
+        let mut g = self.0.stats.inner.lock().unwrap();
+        if g.live.contains_key(&self.0.id) {
+            let c = g.contents.entry(self.0.id).or_default();
+            c.request = Some(body);
+            c.truncated |= truncated;
+        }
+    }
+
+    /// Generated text arrived (a streamed chunk): counts as a token too.
+    pub fn output(&self, content: &str, reasoning: &str) {
+        let mut g = self.0.stats.inner.lock().unwrap();
+        let Some(l) = g.live.get_mut(&self.0.id) else {
+            return;
+        };
+        l.first_token.get_or_insert_with(Instant::now);
+        l.chunks += 1;
+        g.contents.entry(self.0.id).or_default().push(content, reasoning);
+    }
+
+    /// The whole reply at once (non-streaming), or tool calls at the end.
+    pub fn reply(&self, content: &str, reasoning: &str, tool_calls: &[Value]) {
+        let mut g = self.0.stats.inner.lock().unwrap();
+        if !g.live.contains_key(&self.0.id) {
+            return;
+        }
+        let c = g.contents.entry(self.0.id).or_default();
+        c.push(content, reasoning);
+        c.tool_calls.extend(tool_calls.iter().cloned());
     }
 
     /// Prompt processing progress from the backend.
@@ -556,6 +706,57 @@ pub fn prometheus(s: &Snapshot, loaded: &[crate::runner::RunningModel]) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn queued_only_when_slots_are_full() {
+        let s = Arc::new(Stats::default());
+        let phase = |id: u64| {
+            s.snapshot(10).inflight.iter().find(|f| f.id == id).unwrap().phase
+        };
+        let a = s.track("m", "/v1/chat/completions");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let b = s.track("m", "/v1/chat/completions");
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let c = s.track("m", "/v1/chat/completions");
+        for t in [&a, &b, &c] {
+            t.queued(Some(2));
+        }
+        let ids = |t: &Track| t.0.id;
+        // Two slots: the first two are being worked on, the third waits.
+        assert_eq!(phase(ids(&a)), "processing");
+        assert_eq!(phase(ids(&b)), "processing");
+        assert_eq!(phase(ids(&c)), "queued");
+        a.ok(Done::default());
+        assert_eq!(phase(ids(&c)), "processing");
+        // A remote server's slots are unknown: don't claim it's queued.
+        let r = s.track("r", "/v1/chat/completions");
+        r.queued(None);
+        assert_eq!(phase(ids(&r)), "processing");
+    }
+
+    #[test]
+    fn keeps_contents() {
+        let s = Arc::new(Stats::default());
+        let a = s.track("m", "/v1/chat/completions");
+        let img = format!("data:image/png;base64,{}", "A".repeat(10_000));
+        a.request(&serde_json::json!({"messages": [{"role": "user", "content": [{"type": "text", "text": "hi"}, {"image_url": {"url": img}}]}]}));
+        a.output("Hel", "think");
+        a.output("lo", "");
+        let c = s.contents(a.0.id).unwrap();
+        assert!(c.live);
+        assert_eq!((c.contents.content.as_str(), c.contents.reasoning.as_str()), ("Hello", "think"));
+        let req = c.contents.request.unwrap().to_string();
+        assert!(req.contains("\"hi\"") && req.contains("[image · 7 KB]") && !req.contains("AAAA"));
+        a.ok(Done::default());
+        assert!(!s.contents(a.0.id).unwrap().live);
+        // Only the most recent finished requests keep their contents.
+        for _ in 0..KEEP_CONTENTS {
+            let t = s.track("m", "/api/chat");
+            t.output("x", "");
+            t.ok(Done::default());
+        }
+        assert!(s.contents(a.0.id).is_none());
+    }
 
     #[test]
     fn lifecycle() {

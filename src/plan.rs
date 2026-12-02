@@ -17,8 +17,11 @@ const Q8_0: f64 = 34.0 / 32.0;
 /// Compute buffers and runtime overhead on top of weights + KV.
 const OVERHEAD_FIXED: u64 = 512 << 20;
 /// Memory left unused after weights, KV and overhead, like llama.cpp's
-/// default `--fit-target`. Idle models are evicted to make room for others.
-const MARGIN: u64 = 1 << 30;
+/// default `--fit-target`, plus room for other programs (the desktop
+/// compositor, browsers) to grow: on Windows, a full card makes the driver
+/// spill into system RAM and prompt processing all but stops.
+/// Idle models are evicted to make room for others.
+const MARGIN: u64 = 1536 << 20;
 /// MTP drafting's own compute buffers (draft logits and hidden states);
 /// measured about 0.7 GB on Qwen3.8-27B.
 const MTP_OVERHEAD: u64 = 768 << 20;
@@ -467,7 +470,7 @@ mod tests {
         assert!(p.total_bytes() + MARGIN + 4096 * 98304 > 24 * gb, "{p:?}");
         // Very tight: switches to an 8-bit cache to double the window.
         let p = plan(Inputs {
-            budget: 20 * gb + gb / 2,
+            budget: 21 * gb,
             ..base.clone()
         });
         assert_eq!(p.cache_type, "q8_0", "{p:?}");

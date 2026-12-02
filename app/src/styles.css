@@ -716,6 +716,24 @@ input[type="checkbox"], input[type="radio"] { width: auto; accent-color: var(--a
 .modal-body { overflow-y: auto; padding: 14px 18px 0; }
 @keyframes fade-in { from { opacity: 0; } to { opacity: 1; } }
 
+/* ---------- request contents ---------- */
+.req-body { padding-bottom: 16px; }
+.activity.clickable { cursor: pointer; }
+.activity.clickable:hover { background: var(--bg-2); }
+.req-h { font-size: 12px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: var(--text-2); margin: 6px 0 8px; }
+.req-h + * { margin-top: 0; }
+.req-body .req-h:not(:first-child) { margin-top: 18px; }
+.req-turn { display: flex; gap: 12px; padding: 8px 0; border-top: 1px solid var(--border); }
+.req-role { width: 72px; flex-shrink: 0; font-size: 12px; font-weight: 600; color: var(--accent); padding-top: 1px; }
+.req-text { white-space: pre-wrap; word-break: break-word; font: inherit; font-size: 13px; margin: 0 0 4px; }
+.req-chip { display: inline-block; font-size: 12px; padding: 2px 8px; border-radius: 8px; background: var(--bg-2); border: 1px solid var(--border); color: var(--text-2); margin: 2px 0 4px; }
+.req-params { display: flex; flex-wrap: wrap; gap: 4px 12px; padding: 8px 0; border-top: 1px solid var(--border); }
+.req-params > div { width: 100%; }
+.req-reasoning { margin-bottom: 8px; }
+.req-reasoning summary { cursor: pointer; }
+.req-reasoning .req-text { color: var(--text-2); margin-top: 6px; }
+.req-body .codeblock { margin: 4px 0; max-height: 360px; overflow: auto; }
+
 /* ---------- Models: loaded state ---------- */
 .state-chip { display: inline-flex; align-items: center; gap: 5px; height: 19px; padding: 0 7px; border-radius: 10px; font-size: 11px; font-weight: 500; }
 .state-chip.loaded { background: color-mix(in srgb, var(--ok) 14%, transparent); color: var(--ok); }

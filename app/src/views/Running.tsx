@@ -1,3 +1,4 @@
+import RequestDialog from "../components/RequestDialog";
 import { useEffect, useRef, useState } from "react";
 import { Power, ScrollText, X } from "lucide-react";
 import { MemoryInfo, Running as R, StatsSnapshot, api, fmtBytes, fmtDuration, memoryLabel, shortName } from "../api";
@@ -9,6 +10,7 @@ export default function Running() {
   const [logsFor, setLogsFor] = useState<string | null>(null);
   const [mem, setMem] = useState<MemoryInfo | null>(null);
   const [activity, setActivity] = useState<Activity[]>([]);
+  const [openReq, setOpenReq] = useState<number | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -101,10 +103,16 @@ export default function Running() {
                 </div>
               </div>
               {m.ctx_reason && <div className="muted small">Context: {m.ctx_reason}</div>}
+              {m.vram_full && (
+                <div className="banner warn">
+                  GPU memory is full: other programs started using more VRAM after this model loaded, so part of it may be in system RAM and running very
+                  slowly. Cranium reloads it with a context that fits as soon as it's idle. Closing other GPU-heavy apps also helps.
+                </div>
+              )}
               {activity
                 .filter((a) => a.model === m.name)
                 .map((a) => (
-                  <ActivityRow key={a.id} a={a} />
+                  <ActivityRow key={a.id} a={a} onOpen={setOpenReq} />
                 ))}
               {m.engine === "server" ? (
               <div className="run-stats">
@@ -136,12 +144,13 @@ export default function Running() {
         </div>
       </div>
       {logsFor && <Logs model={logsFor} onClose={() => setLogsFor(null)} />}
+      {openReq !== null && <RequestDialog id={openReq} onClose={() => setOpenReq(null)} />}
     </div>
   );
 }
 
 /** One request in flight on a model: phase, prompt progress, speed. */
-export function ActivityRow({ a }: { a: Activity }) {
+export function ActivityRow({ a, onOpen }: { a: Activity; onOpen?: (id: number) => void }) {
   const label =
     a.phase === "loading"
       ? "Waiting for the model to load"
@@ -153,7 +162,7 @@ export function ActivityRow({ a }: { a: Activity }) {
             : "Reading prompt"
           : `Generating · ${a.gen_tokens} tokens${a.tok_per_sec ? ` · ${a.tok_per_sec.toFixed(1)} tok/s` : ""}`;
   return (
-    <div className="activity">
+    <div className={`activity ${onOpen ? "clickable" : ""}`} onClick={() => onOpen?.(a.id)} title={onOpen ? "Show the prompt and reply" : undefined}>
       <div className="row gap small">
         <i className={`live-dot ${a.phase === "generating" ? "" : "idle"}`} />
         <span className="strong">{label}</span>

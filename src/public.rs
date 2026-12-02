@@ -652,6 +652,12 @@ impl PublicService {
                     if let Some(u) = find_url(&line, "login.tailscale.com") {
                         s.action_url = Some(u);
                         s.state = "action_required".into();
+                    } else if lower.contains("listener already exists") {
+                        s.detail = Some(
+                            "That Funnel port is already in use by another `tailscale funnel` or `tailscale serve` \
+                             (often one left running by an earlier Cranium). Stop it, or pick a different HTTPS port."
+                                .into(),
+                        );
                     } else if lower.contains("error")
                         || lower.contains("not enabled")
                         || lower.contains("failed")

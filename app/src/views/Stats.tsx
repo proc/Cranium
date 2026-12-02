@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { AlertCircle, CheckCircle2, CircleSlash, RotateCcw } from "lucide-react";
 import { StatsSnapshot, api, fmtCount, fmtDuration, shortName } from "../api";
 import TimeChart, { Point } from "../components/TimeChart";
+import RequestDialog from "../components/RequestDialog";
 
 const MIN_WINDOW = 5 * 60;
 const MAX_WINDOW = 30 * 60;
@@ -9,6 +10,7 @@ const MAX_WINDOW = 30 * 60;
 export default function Stats() {
   const [s, setS] = useState<StatsSnapshot | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [open, setOpen] = useState<number | null>(null);
 
   useEffect(() => {
     let alive = true;
@@ -92,7 +94,7 @@ export default function Stats() {
           </thead>
           <tbody>
             {s.inflight.map((f) => (
-              <tr key={f.id}>
+              <tr key={f.id} onClick={() => setOpen(f.id)} title="Show the prompt and reply">
                 <td className="muted num">{f.id}</td>
                 <td title={f.model}>{shortName(f.model)}</td>
                 <td className="mono small">{f.endpoint}</td>
@@ -207,7 +209,7 @@ export default function Stats() {
         </thead>
         <tbody>
           {s.recent.map((r) => (
-            <tr key={r.id} title={r.error ?? ""}>
+            <tr key={r.id} title={r.error ?? "Show the prompt and reply"} onClick={() => setOpen(r.id)}>
               <td className="muted num">{new Date(r.started_at).toLocaleTimeString()}</td>
               <td>
                 <StatusLabel status={r.status} />
@@ -233,8 +235,10 @@ export default function Stats() {
         </tbody>
       </table>
       <p className="muted small">
-        Prometheus metrics: <code>/metrics</code> · JSON: <code>/api/stats</code>. Statistics reset when Cranium restarts.
+        Click a request to see its prompt and reply (kept in memory for the last 50). Prometheus metrics: <code>/metrics</code> · JSON:{" "}
+        <code>/api/stats</code>. Statistics reset when Cranium restarts.
       </p>
+      {open !== null && <RequestDialog id={open} onClose={() => setOpen(null)} />}
     </div>
   );
 }

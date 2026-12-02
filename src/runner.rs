@@ -133,6 +133,10 @@ impl Drop for Lease {
 #[derive(Serialize)]
 pub struct RunningModel {
     pub name: String,
+    /// GPU memory filled up after it loaded; it may be spilling into system
+    /// RAM (slow) until it's reloaded.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub vram_full: bool,
     /// `loading` or `ready`.
     pub state: &'static str,
     /// Speculative decoding in use (`MTP`, `n-gram`), if any.
@@ -177,6 +181,8 @@ pub struct Runner {
     /// GPUs llama.cpp uses, refreshed in the background.
     gpu: std::sync::RwLock<GpuState>,
     created: Instant,
+    /// Ask the probe thread for a fresh GPU reading now.
+    reprobe: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default, Clone)]
@@ -185,7 +191,14 @@ struct GpuState {
     devices: Vec<crate::gpu::Device>,
     /// Memory our own models used when `devices[].free` was measured.
     ours_at_probe: u64,
+    /// A discrete GPU with our models on it is (nearly) out of memory:
+    /// other programs grew after they loaded. Models spill into system RAM
+    /// (Windows) and slow to a crawl, so idle ones are reloaded to fit.
+    full: bool,
 }
+
+/// Free VRAM below this, with our models loaded, counts as a full card.
+const FULL_BELOW: u64 = 256 << 20;
 
 /// What limits model memory, for the UI.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -221,6 +234,7 @@ impl Runner {
             system_memory: system_memory().unwrap_or(16 << 30),
             gpu: Default::default(),
             created: Instant::now(),
+            reprobe: Default::default(),
         });
         // GPU memory: probe now, then again whenever our models' footprint
         // changes (discrete GPUs report live free VRAM) or every few minutes.
@@ -234,7 +248,11 @@ impl Runner {
                 let every = if unified { 300 } else { 30 };
                 let due = match last {
                     None => true,
-                    Some((t, o)) => t.elapsed().as_secs() >= every || (!unified && o != ours),
+                    Some((t, o)) => {
+                        t.elapsed().as_secs() >= every
+                            || (!unified && o != ours)
+                            || r.reprobe.swap(false, Ordering::SeqCst)
+                    }
                 };
                 if due {
                     r.probe_gpu(ours);
@@ -281,6 +299,13 @@ impl Runner {
                 tracing::warn!(
                     "llama-server found no GPU; models will run on the CPU \
                      (if you have one, its backend's libraries didn't load)"
+                );
+            }
+            g.full = ours > 0
+                && d.iter().any(|x| !x.unified() && x.total > 0 && x.free < FULL_BELOW);
+            if g.full && !g.devices.iter().any(|x| x.free < FULL_BELOW) {
+                tracing::warn!(
+                    "GPU memory is full: other programs are using more than when the models loaded;                      idle models will be reloaded to fit"
                 );
             }
             g.devices = d;
@@ -1114,6 +1139,8 @@ impl Runner {
     /// Unload expired or crashed instances.
     fn reap(&self) {
         let now = Instant::now();
+        let full = self.gpu.read().unwrap().full;
+        let mut reloaded = false;
         let mut map = self.instances.lock().unwrap();
         map.retain(|k, i| {
             if !i.alive() {
@@ -1135,9 +1162,31 @@ impl Runner {
             if expired {
                 tracing::info!("unloading idle model {}", k.name);
                 i.kill();
+                return false;
             }
-            !expired
+            // VRAM filled up under it: reload (re-planned) on its next request
+            // rather than keep running out of system RAM.
+            if full
+                && i.engine == "llama.cpp"
+                && i.is_idle()
+                && i.last_used.lock().unwrap().elapsed() >= Duration::from_secs(2)
+                && i.loaded_at.elapsed() >= Duration::from_secs(30)
+            {
+                tracing::warn!(
+                    "GPU memory is full; unloading idle {} so it reloads with a context that fits",
+                    k.name
+                );
+                i.kill();
+                reloaded = true;
+                return false;
+            }
+            true
         });
+        if reloaded {
+            // Measure again before anything is planned against the old reading.
+            self.gpu.write().unwrap().full = false;
+            self.reprobe.store(true, Ordering::SeqCst);
+        }
     }
 
     /// Unload a model now (all modes). Returns whether anything was running.
@@ -1182,10 +1231,12 @@ impl Runner {
 
     pub fn running(&self) -> Vec<RunningModel> {
         let now = Instant::now();
+        let full = self.gpu.read().unwrap().full;
         let map = self.instances.lock().unwrap();
         let mut v: Vec<_> = map
             .values()
             .map(|i| RunningModel {
+                vram_full: full && i.engine == "llama.cpp",
                 name: i.manifest.name.clone(),
                 state: "ready",
                 speculative: i.speculative.clone(),
@@ -1219,6 +1270,7 @@ impl Runner {
                 continue;
             }
             v.push(RunningModel {
+                vram_full: false,
                 name: name.clone(),
                 state: "loading",
                 speculative: None,

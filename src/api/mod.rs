@@ -110,6 +110,7 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/api/runtime/llama/{id}", delete(llama_remove))
         .route("/api/stats", get(stats_snapshot))
         .route("/api/stats/reset", post(stats_reset))
+        .route("/api/stats/requests/{id}", get(stats_request))
         .route("/metrics", get(metrics))
         .route("/api/chats", get(chats_load).put(chats_save))
         .route("/api/public/password", post(set_password))
@@ -1129,6 +1130,18 @@ struct StatsQ {
 
 async fn stats_snapshot(State(s): S, Query(q): Query<StatsQ>) -> Json<crate::stats::Snapshot> {
     Json(s.stats.snapshot(q.recent.unwrap_or(50)))
+}
+
+async fn stats_request(
+    State(s): S,
+    axum::extract::Path(id): axum::extract::Path<u64>,
+) -> ApiResult<Json<crate::stats::RequestContents>> {
+    s.stats.contents(id).map(Json).ok_or_else(|| {
+        ApiError(
+            StatusCode::NOT_FOUND,
+            "this request's contents are no longer kept".into(),
+        )
+    })
 }
 
 async fn stats_reset(State(s): S) -> Json<Value> {

@@ -413,7 +413,8 @@ async fn run(
 ) -> ApiResult {
     let model = target.name().to_string();
     track.model(&model);
-    track.queued();
+    track.queued(target.lease().map(|l| l.parallel));
+    track.request(&body);
     let events = upstream(&s.http, &target, path, body).await?;
     let mk = move |content: &str, thinking: &str, tool_calls: &[Value]| -> Map<String, Value> {
         let mut m = Map::new();
@@ -453,12 +454,13 @@ async fn run(
                         }
                     }
                     Ok(Ev::Delta { content, thinking }) => {
-                        track.chunk();
+                        track.output(&content, &thinking);
                         let mut m = mk(&content, &thinking, &[]);
                         m.insert("done".into(), json!(false));
                         yield Value::Object(m);
                     }
                     Ok(Ev::Done(d)) => {
+                        track.reply("", "", &d.tool_calls);
                         if !d.tool_calls.is_empty() {
                             let mut m = mk("", "", &d.tool_calls);
                             m.insert("done".into(), json!(false));
@@ -492,11 +494,12 @@ async fn run(
                 content: c,
                 thinking: t,
             } => {
-                track.chunk();
+                track.output(&c, &t);
                 content.push_str(&c);
                 thinking.push_str(&t);
             }
             Ev::Done(d) => {
+                track.reply("", "", &d.tool_calls);
                 let mut m = mk(&content, &thinking, &d.tool_calls);
                 m.extend(done_fields(&d, started, load));
                 track.ok(finished(&d));
@@ -709,7 +712,8 @@ async fn infill(
     track: Track,
 ) -> ApiResult {
     track.model(&lease.manifest.name);
-    track.queued();
+    track.queued(Some(lease.parallel));
+    track.request(&body);
     let resp = s
         .http
         .post(format!("{}/infill", lease.base_url()))
@@ -725,7 +729,7 @@ async fn infill(
         while let Some(ev) = events.next().await {
             match ev {
                 Ok(v) => {
-                    track.chunk();
+                    track.output(v["content"].as_str().unwrap_or(""), "");
                     let mut o = json!({ "model": model, "created_at": now_rfc3339(), "response": v["content"].as_str().unwrap_or("") , "done": false });
                     if v["stop"].as_bool() == Some(true) {
                         let t = &v["timings"];

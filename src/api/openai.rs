@@ -129,7 +129,7 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
         )
         .await?;
     track.model(target.name());
-    track.queued();
+    track.queued(target.lease().map(|l| l.parallel));
 
     let m = target.manifest();
     if path.ends_with("/chat/completions")
@@ -198,6 +198,7 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
         obj.insert("stream".into(), json!(true));
         obj.insert("stream_options".into(), json!({ "include_usage": true }));
     }
+    track.request(&v);
     let rel = path.strip_prefix("/v1").unwrap_or(&path);
     let upstream = target
         .post(&s.http, rel)
@@ -229,6 +230,9 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
         // Keep the end of the response: that's where usage/timings live.
         let mut tail: Vec<u8> = Vec::new();
         let mut buf: Vec<u8> = Vec::new();
+        // A non-streamed reply, kept whole (up to a limit) to show its text.
+        let mut whole: Vec<u8> = Vec::new();
+        let mut tools = ToolCalls::default();
         while let Some(chunk) = body.next().await {
             let c = match chunk {
                 Ok(c) => c,
@@ -243,6 +247,9 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
                 tail.drain(..tail.len() - 16 * 1024);
             }
             if !sse {
+                if whole.len() + c.len() <= 4 << 20 {
+                    whole.extend_from_slice(&c);
+                }
                 yield Ok(c);
                 continue;
             }
@@ -269,7 +276,9 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
                         track.progress(n("processed_tokens"), n("total_tokens"));
                     }
                     if carries_token(&ev) {
-                        track.chunk();
+                        let (text, reasoning) = delta_text(&ev);
+                        track.output(&text, &reasoning);
+                        tools.add(&ev["choices"][0]["delta"]["tool_calls"]);
                     }
                 }
                 out.extend_from_slice(&line);
@@ -280,6 +289,13 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
         }
         if !buf.is_empty() {
             yield Ok(Bytes::from(std::mem::take(&mut buf)));
+        }
+        if !tools.0.is_empty() {
+            track.reply("", "", &tools.0);
+        }
+        if let Ok(full) = serde_json::from_slice::<Value>(&whole) {
+            let (text, reasoning, calls) = reply_text(&full);
+            track.reply(&text, &reasoning, &calls);
         }
         let text = String::from_utf8_lossy(&tail);
         if failed {
@@ -312,7 +328,9 @@ async fn read_sse(
             return; // e.g. `[DONE]`
         };
         if carries_token(&ev) {
-            track.chunk();
+            let (text, reasoning) = delta_text(&ev);
+            track.output(&text, &reasoning);
+            track.reply("", "", &ev["choices"][0]["delta"]["tool_calls"].as_array().cloned().unwrap_or_default());
         }
         f(ev);
     };
@@ -463,6 +481,61 @@ async fn collect_completion(upstream: reqwest::Response, track: &Track, chat: bo
     };
     track.ok(usage_from(&resp.to_string()));
     Ok(Json(resp).into_response())
+}
+
+/// Text and reasoning in one stream event.
+fn delta_text(ev: &Value) -> (String, String) {
+    // Responses API: `response.output_text.delta`, `response.reasoning_text.delta`, ...
+    if let Some(t) = ev["type"].as_str() {
+        let d = ev["delta"].as_str().unwrap_or("").to_string();
+        return match t {
+            "response.output_text.delta" => (d, String::new()),
+            _ if t.starts_with("response.reasoning") && t.ends_with(".delta") => (String::new(), d),
+            _ => (String::new(), String::new()),
+        };
+    }
+    let c = &ev["choices"][0];
+    let d = &c["delta"];
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let text = d["content"].as_str().or(c["text"].as_str()).unwrap_or("").to_string();
+    let reasoning = if d["reasoning_content"].is_string() { s(&d["reasoning_content"]) } else { s(&d["reasoning"]) };
+    (text, reasoning)
+}
+
+/// Text, reasoning and tool calls of a whole (non-streamed) reply.
+fn reply_text(v: &Value) -> (String, String, Vec<Value>) {
+    let c = &v["choices"][0];
+    let m = &c["message"];
+    let s = |v: &Value| v.as_str().unwrap_or("").to_string();
+    let text = m["content"].as_str().or(c["text"].as_str()).unwrap_or("").to_string();
+    let reasoning = if m["reasoning_content"].is_string() { s(&m["reasoning_content"]) } else { s(&m["reasoning"]) };
+    let calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
+    (text, reasoning, calls)
+}
+
+/// Streamed tool calls arrive in pieces (by index); put them back together.
+#[derive(Default)]
+struct ToolCalls(Vec<Value>);
+
+impl ToolCalls {
+    fn add(&mut self, deltas: &Value) {
+        for d in deltas.as_array().into_iter().flatten() {
+            let i = d["index"].as_u64().unwrap_or(self.0.len() as u64) as usize;
+            while self.0.len() <= i {
+                self.0.push(json!({ "type": "function", "function": { "name": "", "arguments": "" } }));
+            }
+            let t = &mut self.0[i];
+            if let Some(id) = d["id"].as_str() {
+                t["id"] = json!(id);
+            }
+            for k in ["name", "arguments"] {
+                if let Some(piece) = d["function"][k].as_str() {
+                    let cur = t["function"][k].as_str().unwrap_or("").to_string();
+                    t["function"][k] = json!(cur + piece);
+                }
+            }
+        }
+    }
 }
 
 /// Does this stream event carry generated output (text, reasoning or a tool call)?
