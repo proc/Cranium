@@ -194,6 +194,8 @@ export type LoadSettings = {
 export type ModelParams = {
   num_ctx?: number;
   system?: string;
+  /** Thinking for requests that don't choose; unset = the model's default. */
+  thinking?: boolean;
   options: Record<string, unknown>;
   extra_args?: string[];
   load: LoadSettings;

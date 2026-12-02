@@ -501,6 +501,7 @@ pub fn create(
                 system,
                 options,
                 extra_args: args,
+                thinking: None,
                 load: Default::default(),
             },
         )?,

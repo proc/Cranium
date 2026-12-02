@@ -77,6 +77,9 @@ pub struct Instance {
     spilled_at: Mutex<Option<Instant>>,
     /// Consecutive checks that saw heavy PCIe traffic while it was busy.
     thrash: std::sync::atomic::AtomicU32,
+    /// Another model is waiting for its memory: it finishes the requests it
+    /// has but takes no new ones, so it goes idle and can be swapped out.
+    draining: std::sync::atomic::AtomicBool,
     /// Stops the process at next launch if Cranium dies without stopping it.
     _tracked: Option<crate::process::Tracked>,
 }
@@ -223,6 +226,8 @@ struct GpuState {
 
 /// Free VRAM below this, with our models loaded, counts as a full card.
 const FULL_BELOW: u64 = 256 << 20;
+/// How long a load waits for busy models to finish before loading beside them.
+const BUSY_WAIT: Duration = Duration::from_secs(600);
 /// More of a process's GPU memory than this moved out of VRAM: spilled.
 const SPILL_ABOVE: u64 = 192 << 20;
 /// A spilled model that's still busy (or silent) after this long is stuck.
@@ -498,11 +503,16 @@ impl Runner {
             old.kill();
         }
         let manifest_for_switch = manifest.clone();
+        let drained = self.wait_for_room(&key, &manifest, &opts).await;
         let plan = self.plan_for(&manifest, &opts, embedding);
         let need = plan.as_ref().map_or(manifest.size, |p| p.total_bytes());
         // Let unloaded models exit first, or the new one allocates while
         // their VRAM is still taken and spills into system RAM.
         let stopped = self.make_room(&manifest, need);
+        // Models that went idle were swapped out; any still busy (timed out) serve again.
+        for i in drained {
+            i.draining.store(false, Ordering::SeqCst);
+        }
         let evicted = !stopped.is_empty();
         for mut c in stopped {
             let _ = tokio::time::timeout(Duration::from_secs(15), c.wait()).await;
@@ -552,10 +562,52 @@ impl Runner {
         Ok(Lease(inst))
     }
 
+    /// Busy models would squeeze this one into a smaller context (or not
+    /// fit at all): stop giving them new requests and wait, up to
+    /// `BUSY_WAIT`, until they finish, so they can be swapped out. Loading
+    /// both would overfill the GPU. Returns the models put on hold.
+    async fn wait_for_room(&self, key: &Key, m: &Manifest, opts: &LoadOpts) -> Vec<Arc<Instance>> {
+        let deadline = Instant::now() + BUSY_WAIT;
+        let mut held: Vec<Arc<Instance>> = vec![];
+        loop {
+            let (Some(now), Some(ideal)) = (
+                self.plan_with(m, opts, key.embedding, false),
+                self.plan_with(m, opts, key.embedding, true),
+            ) else {
+                break;
+            };
+            let squeezed = now.ctx < ideal.ctx || now.total_bytes() > self.free_budget(Some(&m.name));
+            let busy: Vec<Arc<Instance>> = self
+                .instances
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|i| &i.key != key && !i.is_idle())
+                .cloned()
+                .collect();
+            if !squeezed || busy.is_empty() {
+                break;
+            }
+            if Instant::now() > deadline {
+                tracing::warn!("{} still busy after {}s; loading {} beside it", busy[0].manifest.name, BUSY_WAIT.as_secs(), m.name);
+                break;
+            }
+            for i in busy {
+                if !i.draining.swap(true, Ordering::SeqCst) {
+                    tracing::info!("waiting for {} to finish its requests before loading {}", i.manifest.name, m.name);
+                    held.push(i);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        held
+    }
+
     fn try_existing(&self, key: &Key, m: &Manifest, opts: &LoadOpts) -> Option<Lease> {
         let map = self.instances.lock().unwrap();
         let inst = map.get(key)?;
         if !inst.alive()
+            || inst.draining.load(Ordering::SeqCst)
             || inst.manifest.digest != m.digest
             || inst.manifest.params.extra_args != m.params.extra_args
             || inst.manifest.params.load != m.params.load
@@ -601,6 +653,11 @@ impl Runner {
     /// Memory a model could get right now: our budget minus busy models,
     /// and no more than what's free (plus idle models we'd evict).
     pub fn free_budget(&self, except: Option<&str>) -> u64 {
+        self.budget_with(except, false)
+    }
+
+    /// `free_budget`, optionally as if every other model were idle.
+    fn budget_with(&self, except: Option<&str>, all_idle: bool) -> u64 {
         let (mut busy, mut idle) = (0u64, 0u64);
         for i in self
             .instances
@@ -609,7 +666,7 @@ impl Runner {
             .values()
             .filter(|i| Some(i.manifest.name.as_str()) != except)
         {
-            if i.is_idle() {
+            if all_idle || i.is_idle() {
                 idle += i.mem_bytes
             } else {
                 busy += i.mem_bytes
@@ -652,6 +709,7 @@ impl Runner {
             allow_q8: self.cfg.flash_attn != "off",
             kv_types: None,
             parallel: self.cfg.parallel,
+            ubatch: 0,
             mtp: self.cfg.speculative != "off"
                 && info.and_then(|i| {
                     let a = i.architecture()?.to_string();
@@ -740,6 +798,17 @@ impl Runner {
         opts: &LoadOpts,
         embedding: bool,
     ) -> Option<crate::plan::Plan> {
+        self.plan_with(m, opts, embedding, false)
+    }
+
+    /// `plan_for`, optionally as if every other model were idle (evictable).
+    fn plan_with(
+        &self,
+        m: &Manifest,
+        opts: &LoadOpts,
+        embedding: bool,
+        all_idle: bool,
+    ) -> Option<crate::plan::Plan> {
         if m.is_mlx() {
             return None;
         }
@@ -755,7 +824,7 @@ impl Runner {
             .or((self.cfg.default_ctx > 0).then_some(self.cfg.default_ctx));
         // Memory this model can actually get: our budget minus busy models,
         // and no more than what's free right now (plus idle models we'd evict).
-        let budget = self.free_budget(Some(&m.name));
+        let budget = self.budget_with(Some(&m.name), all_idle);
         let ooms = self.oom.lock().unwrap().get(&m.name).copied().unwrap_or(0);
         let auto_max = if embedding {
             self.cfg.max_auto_ctx.min(8192)
@@ -789,6 +858,7 @@ impl Runner {
             } else {
                 m.params.load.parallel.unwrap_or(self.cfg.parallel).max(1)
             },
+            ubatch: ubatch_size(m, &self.cfg.extra_args),
             mtp: !embedding
                 && self
                     .cfg
@@ -1166,6 +1236,7 @@ impl Runner {
             shared_min: std::sync::atomic::AtomicU64::new(u64::MAX),
             dedicated_max: Default::default(),
             spilled_at: Mutex::new(None),
+            draining: Default::default(),
             thrash: Default::default(),
             spilled: Default::default(),
             manifest,
@@ -1461,6 +1532,22 @@ impl Runner {
         let lines: Vec<String> = s.lines().map(str::to_string).collect();
         Ok(lines[lines.len().saturating_sub(n)..].to_vec())
     }
+}
+
+/// The micro-batch a llama.cpp model will run with: its setting, else `-ub`
+/// in extra arguments (the model's win over the config's); 0 = default.
+fn ubatch_size(m: &Manifest, cfg_args: &[String]) -> u32 {
+    m.params.load.ubatch_size.unwrap_or_else(|| {
+        let mut ub = 0;
+        for args in [cfg_args, &m.params.extra_args[..]] {
+            for w in args.windows(2) {
+                if matches!(w[0].as_str(), "-ub" | "--ubatch-size") {
+                    ub = w[1].parse().unwrap_or(ub);
+                }
+            }
+        }
+        ub
+    })
 }
 
 fn log_file(name: &str) -> PathBuf {

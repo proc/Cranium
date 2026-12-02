@@ -28,6 +28,34 @@ const MTP_OVERHEAD: u64 = 768 << 20;
 /// Below this, try an 8-bit KV cache to get a usefully large window.
 const Q8_THRESHOLD: u32 = 32768;
 const MIN_CTX: u32 = 2048;
+/// llama.cpp's default micro-batch (`-ub`).
+pub const DEFAULT_UBATCH: u32 = 512;
+/// Micro-batches up to this size fit in the fixed overhead above (measured).
+const COVERED_UBATCH: u32 = 1024;
+
+/// Extra compute-buffer memory for a micro-batch larger than the overhead covers.
+/// Each token in a micro-batch needs its output logits (`n_vocab` floats) and
+/// activations on the GPU: measured 888 MiB going from 1024 to 2048 on a
+/// 201k-vocab model, where this estimates 929 MiB.
+fn ubatch_overhead(info: Option<&GgufInfo>, ubatch: u32) -> u64 {
+    let extra = ubatch.saturating_sub(COVERED_UBATCH) as u64;
+    if extra == 0 {
+        return 0;
+    }
+    let arch = info.and_then(|i| i.architecture()).unwrap_or("");
+    let num = |k: &str| info.and_then(|i| i.get_u64(k));
+    let vocab = num(&format!("{arch}.vocab_size"))
+        .or_else(|| {
+            info?.metadata.get("tokenizer.ggml.tokens").and_then(|t| {
+                t.get("len")
+                    .and_then(Value::as_u64)
+                    .or_else(|| t.as_array().map(|a| a.len() as u64))
+            })
+        })
+        .unwrap_or(152_064);
+    let embd = num(&format!("{arch}.embedding_length")).unwrap_or(4096);
+    extra * (4 * vocab + 64 * embd)
+}
 
 #[derive(Debug, Clone, Copy, Default, Serialize, PartialEq)]
 pub struct KvShape {
@@ -42,15 +70,17 @@ pub struct KvShape {
     pub mtp_per_token: u64,
     /// Parallel sequences (slots); sliding layers keep a window for each.
     pub seqs: u64,
+    /// Micro-batch size; sliding layers keep one extra batch of cells.
+    pub ubatch: u64,
 }
 
 impl KvShape {
     pub fn bytes(&self, ctx: u32, per_elem: f64) -> u64 {
         let ctx = ctx as u64;
         // llama.cpp keeps `window × sequences + ubatch` cells per sliding
-        // layer (unified cache); assume a 1024 ubatch.
+        // layer (unified cache).
         let swa_cells = if self.window > 0 {
-            self.window * self.seqs.max(1) + 1024
+            self.window * self.seqs.max(1) + self.ubatch.max(DEFAULT_UBATCH as u64)
         } else {
             1
         };
@@ -194,6 +224,8 @@ pub struct Inputs<'a> {
     pub mtp: bool,
     /// Parallel slots the model will run with.
     pub parallel: u32,
+    /// Micro-batch size (`-ub`); 0 = llama.cpp's default.
+    pub ubatch: u32,
 }
 
 /// Bytes per element of a llama.cpp KV cache type.
@@ -219,13 +251,16 @@ pub fn plan(i: Inputs) -> Plan {
     let model_max = i.model_max.max(MIN_CTX);
     let shape = i.info.and_then(kv_shape).map(|mut s| {
         s.seqs = i.parallel.max(1) as u64;
+        s.ubatch = i.ubatch.max(DEFAULT_UBATCH) as u64;
         if i.mtp {
             s.full_per_token += s.mtp_per_token;
         }
         s
     });
     let kv = |ctx: u32, per: f64| shape.map(|s| s.bytes(ctx, per)).unwrap_or(0);
-    let overhead = overhead(i.weights) + if i.mtp { MTP_OVERHEAD } else { 0 };
+    let overhead = overhead(i.weights)
+        + ubatch_overhead(i.info, i.ubatch)
+        + if i.mtp { MTP_OVERHEAD } else { 0 };
     let mut p = Plan {
         ctx: 0,
         cache_type: "f16".into(),
@@ -354,6 +389,16 @@ mod tests {
     }
 
     #[test]
+    fn bigger_ubatch_costs_memory() {
+        let i = info("inkling2", json!({"vocab_size": 201024, "embedding_length": 2304}));
+        assert_eq!(ubatch_overhead(Some(&i), 0), 0);
+        assert_eq!(ubatch_overhead(Some(&i), 1024), 0);
+        // Measured 888 MiB between 1024 and 2048.
+        let step = ubatch_overhead(Some(&i), 2048) - ubatch_overhead(Some(&i), 1024);
+        assert!((888 << 20..1024 << 20).contains(&step), "{step}");
+    }
+
+    #[test]
     fn gqa_shape() {
         // qwen3-coder 30B: 48 layers × 4 KV heads × (128+128)
         let i = info(
@@ -440,6 +485,7 @@ mod tests {
             kv_types: Some(("q8_0".into(), "q8_0".into())),
             mtp: false,
             parallel: 2,
+            ubatch: 0,
         };
         let off = plan(base.clone());
         let on = plan(Inputs { mtp: true, ..base });
@@ -468,6 +514,7 @@ mod tests {
             kv_types: None,
             mtp: false,
             parallel: 2,
+            ubatch: 0,
         };
         // Plenty of room: capped by the auto limit.
         let p = plan(Inputs { ..base.clone() });

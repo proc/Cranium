@@ -1333,6 +1333,8 @@ struct ModelSettingsReq {
     #[serde(default)]
     system: Option<String>,
     #[serde(default)]
+    thinking: Option<bool>,
+    #[serde(default)]
     options: Map<String, Value>,
     #[serde(default)]
     extra_args: Vec<String>,
@@ -1358,6 +1360,7 @@ async fn save_model_settings(
     let mut m = store.resolve(&req.model)?;
     m.params.num_ctx = req.num_ctx.filter(|n| *n > 0);
     m.params.system = req.system.filter(|t| !t.trim().is_empty());
+    m.params.thinking = req.thinking;
     m.params.options = req
         .options
         .into_iter()

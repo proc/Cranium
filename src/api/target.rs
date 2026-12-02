@@ -53,6 +53,9 @@ impl Target {
         let (Target::Local(l), Some(obj)) = (self, body.as_object_mut()) else {
             return;
         };
+        if let Some(on) = l.manifest.params.thinking {
+            default_thinking(obj, on, l.engine == "llama.cpp");
+        }
         if l.engine != "mlx-vlm" {
             return;
         }
@@ -403,5 +406,60 @@ mod tests {
             run(&["<think>never closed"]),
             ("".into(), "never closed".into())
         );
+    }
+}
+
+/// The model's thinking setting, for a chat request that doesn't choose
+/// itself (`enable_thinking`, a reasoning effort or budget, `think`).
+fn default_thinking(obj: &mut serde_json::Map<String, Value>, on: bool, llama: bool) {
+    if !obj.contains_key("messages") && !obj.contains_key("input") {
+        return; // raw-prompt completions: no chat template
+    }
+    let chose = obj
+        .get("chat_template_kwargs")
+        .is_some_and(|k| k.get("enable_thinking").is_some())
+        || ["reasoning_effort", "reasoning_budget", "think", "reasoning"]
+            .iter()
+            .any(|k| obj.get(*k).is_some_and(|v| !v.is_null()));
+    if chose {
+        return;
+    }
+    let kwargs = obj
+        .entry("chat_template_kwargs")
+        .or_insert_with(|| serde_json::json!({}));
+    if !kwargs.is_object() {
+        *kwargs = serde_json::json!({});
+    }
+    kwargs["enable_thinking"] = Value::Bool(on);
+    // Templates that ignore `enable_thinking`: llama.cpp also stops the
+    // reasoning itself.
+    if !on && llama {
+        obj.insert("reasoning_budget".into(), 0.into());
+    }
+}
+
+#[cfg(test)]
+mod thinking_tests {
+    use serde_json::json;
+
+    fn run(mut v: serde_json::Value, on: bool) -> serde_json::Value {
+        super::default_thinking(v.as_object_mut().unwrap(), on, true);
+        v
+    }
+
+    #[test]
+    fn defaults_only_when_unchosen() {
+        let v = run(json!({"messages": [], "chat_template_kwargs": {"x": 1}}), false);
+        assert_eq!(v["chat_template_kwargs"], json!({"x": 1, "enable_thinking": false}));
+        assert_eq!(v["reasoning_budget"], 0);
+        let v = run(json!({"messages": []}), true);
+        assert_eq!(v["chat_template_kwargs"]["enable_thinking"], true);
+        assert!(v.get("reasoning_budget").is_none());
+        let asked = json!({"messages": [], "chat_template_kwargs": {"enable_thinking": true}});
+        assert_eq!(run(asked.clone(), false), asked);
+        let effort = json!({"messages": [], "reasoning_effort": "high"});
+        assert_eq!(run(effort.clone(), false), effort);
+        let raw = json!({"prompt": "hi"});
+        assert_eq!(run(raw.clone(), false), raw);
     }
 }

@@ -65,7 +65,7 @@ const SECTIONS: { id: SectionId; label: string; icon: React.ComponentType<{ size
 const SECTION_KEYS: Record<SectionId, string[]> = {
   memory: ["num_ctx", "load.cache_type_k", "load.cache_type_v", "load.flash_attn", "load.gpu_layers", "load.n_cpu_moe", "load.mlx_kv_bits"],
   speed: ["load.speculative", "load.spec_draft_max", "load.parallel", "load.batch_size", "load.ubatch_size", "load.cache_prompt", "load.cache_reuse", "load.mlx_prefill_step", "load.mlx_max_tokens"],
-  sampling: ["options.*"],
+  sampling: ["thinking", "options.*"],
   system: ["system"],
   lifecycle: ["load.keep_alive_secs"],
   advanced: ["load.load_mode", "load.threads", "load.threads_batch", "load.rope_scaling", "load.rope_freq_base", "load.rope_freq_scale", "load.yarn_orig_ctx", "load.swa_full", "extra_args"],
@@ -529,6 +529,25 @@ export default function ModelSettings({
 
           {/* ---------------- Sampling ---------------- */}
           <Section id="sampling" title="Sampling" lead="How the model picks each word. Apps can still override these per request.">
+            <Row
+              label="Thinking"
+              hint={
+                p.thinking === false
+                  ? "Answers straight away, without reasoning first. Much faster for quick tasks like completions."
+                  : p.thinking
+                    ? "Reasons before every answer."
+                    : "The model's own default. Reasoning models think first, which can take thousands of tokens."
+              }
+              keywords="thinking reasoning think enable_thinking fast"
+              changed={ch("thinking")}
+              onReset={() => rs("thinking")}
+            >
+              <Seg
+                value={p.thinking === undefined ? "auto" : p.thinking ? "on" : "off"}
+                options={[["auto", "Automatic"], ["on", "On"], ["off", "Off"]]}
+                onChange={(v) => setP({ ...p, thinking: v === "auto" ? undefined : v === "on" })}
+              />
+            </Row>
             <Row label="Style" hint={PRESETS.find((x) => x.id === activePreset)?.hint ?? (activePreset === "default" ? "The values the model ships with." : "Your own mix. Pick a preset to start over.")} keywords="preset precise balanced creative" wide>
               <Seg
                 value={activePreset}
@@ -1157,7 +1176,7 @@ function NumInput({ value, placeholder, step, onChange }: { value?: number; plac
 /* ------------------------------------------------------------------ */
 
 function normalize(p: ModelParams): ModelParams {
-  return { num_ctx: p.num_ctx || undefined, system: p.system || undefined, options: clean(p.options ?? {}), extra_args: p.extra_args ?? [], load: clean(p.load ?? {}) };
+  return { num_ctx: p.num_ctx || undefined, system: p.system || undefined, thinking: p.thinking ?? undefined, options: clean(p.options ?? {}), extra_args: p.extra_args ?? [], load: clean(p.load ?? {}) };
 }
 
 /** Read a setting by path: "num_ctx", "system", "extra_args", "load.x", "options.x". */
@@ -1190,6 +1209,7 @@ function countChanges(a: ModelParams, b: ModelParams): number {
   let n = 0;
   if ((a.num_ctx ?? null) !== (b.num_ctx ?? null)) n++;
   if ((a.system ?? "") !== (b.system ?? "")) n++;
+  if ((a.thinking ?? null) !== (b.thinking ?? null)) n++;
   if ((a.extra_args ?? []).join(" ") !== (b.extra_args ?? []).join(" ")) n++;
   for (const [x, y] of [
     [a.options, b.options],

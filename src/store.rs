@@ -23,6 +23,10 @@ pub struct ModelParams {
     /// System prompt injected when a chat has none.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub system: Option<String>,
+    /// Thinking for requests that don't choose: `false` turns it off (fast
+    /// short answers from a reasoning model), `true` on; unset = the model's own default.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking: Option<bool>,
     /// Default sampling options (temperature, top_p, ...), Ollama option names.
     #[serde(default, skip_serializing_if = "Map::is_empty")]
     pub options: Map<String, Value>,
@@ -39,6 +43,7 @@ impl ModelParams {
     pub fn is_empty(&self) -> bool {
         self.num_ctx.is_none()
             && self.system.is_none()
+            && self.thinking.is_none()
             && self.options.is_empty()
             && self.extra_args.is_empty()
             && self.load.is_default()

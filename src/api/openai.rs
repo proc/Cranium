@@ -185,18 +185,23 @@ async fn proxy_impl(s: &super::AppState, uri: Uri, body: Bytes, track: Track) ->
     if collect && let Some(obj) = v.as_object_mut() {
         obj.insert("stream".into(), json!(true));
     }
-    // mlx-lm's whole replies carry no timings at all: stream those too and rebuild
-    // the reply. Not when token probabilities are wanted: mlx-lm doesn't stream them.
+    // Whole (non-streamed) replies: stream them from the backend and rebuild
+    // the reply, so their progress, tokens and text show live (a thinking
+    // model can work for minutes before a whole reply arrives) and mlx-lm's
+    // get timings. Not when token probabilities are wanted: mlx-lm doesn't stream them.
     let chat = path.ends_with("/chat/completions");
     let collect_mlx = !streaming
         && (chat || path.ends_with("/v1/completions"))
-        && target.lease().is_some_and(|l| l.engine == "mlx")
+        && target.lease().is_some_and(|l| l.engine == "mlx" || l.engine == "llama.cpp")
         && v.get("logprobs").is_none_or(|x| x.is_null() || x == &json!(false))
         && v.get("top_logprobs").is_none_or(|x| x.is_null() || x == &json!(0))
         && v.get("n").is_none_or(|x| x.is_null() || x == &json!(1));
     if collect_mlx && let Some(obj) = v.as_object_mut() {
         obj.insert("stream".into(), json!(true));
         obj.insert("stream_options".into(), json!({ "include_usage": true }));
+        if target.lease().is_some_and(|l| l.engine == "llama.cpp") {
+            obj.insert("return_progress".into(), json!(true));
+        }
     }
     track.request(&v);
     let rel = path.strip_prefix("/v1").unwrap_or(&path);
@@ -327,6 +332,10 @@ async fn read_sse(
         let Ok(ev) = serde_json::from_slice::<Value>(data.trim_ascii()) else {
             return; // e.g. `[DONE]`
         };
+        if let Some(p) = ev.get("prompt_progress").filter(|p| p.is_object()) {
+            let n = |k: &str| p[k].as_u64().unwrap_or(0);
+            track.progress(n("processed").max(n("cache")), n("total"));
+        }
         if carries_token(&ev) {
             let (text, reasoning) = delta_text(&ev);
             track.output(&text, &reasoning);
@@ -388,7 +397,10 @@ struct Completion {
     head: Option<Value>,
     text: String,
     reasoning: String,
-    tool_calls: Vec<Value>,
+    /// llama.cpp names it `reasoning_content`, mlx-lm `reasoning`.
+    reasoning_key: Option<&'static str>,
+    tool_calls: ToolCalls,
+    timings: Option<Value>,
     finish_reason: Option<Value>,
     usage: Option<Value>,
     saw_choice: bool,
@@ -402,6 +414,9 @@ impl Completion {
         if ev["usage"].is_object() {
             self.usage = Some(ev["usage"].clone());
         }
+        if ev["timings"].is_object() {
+            self.timings = Some(ev["timings"].clone());
+        }
         let Some(c) = ev["choices"].get(0) else {
             return;
         };
@@ -410,16 +425,14 @@ impl Completion {
         if let Some(t) = d["content"].as_str().or(c["text"].as_str()) {
             self.text.push_str(t);
         }
-        if let Some(t) = d["reasoning"].as_str() {
-            self.reasoning.push_str(t);
-        }
-        for tc in d["tool_calls"].as_array().into_iter().flatten() {
-            let mut tc = tc.clone();
-            if let Some(o) = tc.as_object_mut() {
-                o.shift_remove("index"); // only streamed tool calls carry one
+        for key in ["reasoning_content", "reasoning"] {
+            if let Some(t) = d[key].as_str() {
+                self.reasoning.push_str(t);
+                self.reasoning_key.get_or_insert(key);
             }
-            self.tool_calls.push(tc);
         }
+        // Streamed in pieces by index (llama.cpp) or whole (mlx-lm).
+        self.tool_calls.add(&d["tool_calls"]);
         if !c["finish_reason"].is_null() {
             self.finish_reason = Some(c["finish_reason"].clone());
         }
@@ -441,10 +454,11 @@ impl Completion {
                 if self.text.is_empty() { Value::Null } else { json!(self.text) },
             );
             if !self.reasoning.is_empty() {
-                msg.insert("reasoning".into(), json!(self.reasoning));
+                let key = self.reasoning_key.unwrap_or("reasoning");
+                msg.insert(key.into(), json!(self.reasoning));
             }
-            if !self.tool_calls.is_empty() {
-                msg.insert("tool_calls".into(), json!(self.tool_calls));
+            if !self.tool_calls.0.is_empty() {
+                msg.insert("tool_calls".into(), json!(self.tool_calls.0));
             }
             choice.insert("message".into(), Value::Object(msg));
         } else {
@@ -468,11 +482,14 @@ impl Completion {
         if let Some(u) = self.usage {
             out.insert("usage".into(), u);
         }
+        if let Some(t) = self.timings {
+            out.insert("timings".into(), t);
+        }
         Some(Value::Object(out))
     }
 }
 
-/// Read mlx-lm's stream for a request the client wanted whole, and answer it whole.
+/// Read the stream for a request the client wanted whole, and answer it whole.
 async fn collect_completion(upstream: reqwest::Response, track: &Track, chat: bool) -> ApiResult {
     let mut c = Completion::default();
     read_sse(upstream, track, |ev| c.add(ev)).await?;
@@ -657,6 +674,28 @@ mod tests {
         let r = t.finish(false).unwrap();
         assert_eq!((r["object"].as_str(), r["choices"][0]["text"].as_str()), (Some("text_completion"), Some("Once upon")));
         assert!(Completion::default().finish(true).is_none());
+    }
+
+    #[test]
+    fn rebuilds_llama_cpp_completion() {
+        let ev = |delta: Value, finish: Value| json!({"id":"c","object":"chat.completion.chunk","model":"m","created":1,"choices":[{"index":0,"finish_reason":finish,"delta":delta}]});
+        let mut c = Completion::default();
+        c.add(json!({"id":"c","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":null}}],"prompt_progress":{"total":9,"processed":9}}));
+        c.add(ev(json!({"reasoning_content":"Hmm, "}), Value::Null));
+        c.add(ev(json!({"reasoning_content":"ok."}), Value::Null));
+        c.add(ev(json!({"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"run","arguments":""}}]}), Value::Null));
+        c.add(ev(json!({"tool_calls":[{"index":0,"function":{"arguments":"{\"cmd\":"}}]}), Value::Null));
+        c.add(ev(json!({"tool_calls":[{"index":0,"function":{"arguments":"\"ls\"}"}}]}), Value::Null));
+        c.add(ev(json!({}), json!("tool_calls")));
+        c.add(json!({"id":"c","object":"chat.completion.chunk","choices":[],"usage":{"completion_tokens":7},"timings":{"predicted_n":7}}));
+        let r = c.finish(true).unwrap();
+        let m = &r["choices"][0]["message"];
+        assert_eq!(m["reasoning_content"], "Hmm, ok.");
+        assert!(m.get("reasoning").is_none());
+        assert_eq!(m["content"], Value::Null);
+        assert_eq!(m["tool_calls"], json!([{"id":"call_1","type":"function","function":{"name":"run","arguments":"{\"cmd\":\"ls\"}"}}]));
+        assert_eq!(r["timings"]["predicted_n"], 7);
+        assert_eq!(r["usage"]["completion_tokens"], 7);
     }
 
     #[test]
