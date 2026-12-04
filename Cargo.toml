@@ -17,6 +17,7 @@ flate2 = "1.1.11"
 futures = "0.3.34"
 getrandom = "0.4"
 hex = "0.4.3"
+parquet = { version = "60.2.0", default-features = false, features = ["snap", "zstd", "flate2-rust_backend", "lz4", "brotli", "json"] }
 igd-next = { version = "0.18", features = ["aio_tokio"] }
 indicatif = "0.18.6"
 rustyline = "19.0.0"

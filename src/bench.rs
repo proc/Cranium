@@ -1,4 +1,4 @@
-//! Benchmarks: dataset rows from Hugging Face (cached on disk), saved runs,
+//! Benchmarks: datasets from Hugging Face (cached on disk), saved runs,
 //! and a Python runner that executes model-written code against test cases.
 
 use crate::api::{ApiError, ApiResult, S};
@@ -17,7 +17,9 @@ use std::time::Duration;
 
 use crate::api::AppState;
 
-const DATASETS: &str = "https://datasets-server.huggingface.co";
+const HF: &str = "https://huggingface.co";
+/// Files up to this size are downloaded whole; bigger ones column by column.
+const WHOLE_FILE: u64 = 48 << 20;
 
 fn dir() -> PathBuf {
     crate::config::home().join("bench")
@@ -26,7 +28,8 @@ fn dir() -> PathBuf {
 /// Routes the app and signed-in browsers can use.
 pub fn routes() -> Router<Arc<AppState>> {
     Router::new()
-        .route("/api/bench/hf/{what}", get(hf))
+        .route("/api/bench/hf/splits", get(splits))
+        .route("/api/bench/hf/table", get(table))
         .route("/api/bench/runs", get(runs_list))
         .route("/api/bench/runs/{id}", axum::routing::put(run_save).delete(run_delete))
 }
@@ -36,105 +39,317 @@ pub fn local_routes() -> Router<Arc<AppState>> {
     Router::new().route("/api/bench/python", post(python))
 }
 
-// ---------- dataset rows ----------
+// ---------- datasets ----------
+//
+// Hugging Face converts every dataset to Parquet. Reading those files from
+// its CDN takes one request per file (or per column for huge files), where
+// the datasets server's row API takes one per page and is rate-limited
+// hard. Each table is converted to JSON once and kept on disk.
 
 #[derive(Deserialize)]
-struct HfQ {
+struct TableQ {
     dataset: String,
     #[serde(default)]
     config: Option<String>,
     #[serde(default)]
     split: Option<String>,
+    /// Comma-separated top-level columns to keep; all when empty.
     #[serde(default)]
-    offset: Option<u64>,
-    #[serde(default)]
-    length: Option<u64>,
+    columns: Option<String>,
 }
 
 fn safe(s: &str) -> bool {
     !s.is_empty() && s.len() < 200 && s.chars().all(|c| c.is_ascii_alphanumeric() || "-_./".contains(c)) && !s.contains("..")
 }
 
-/// `rows` or `size` from the datasets server. Rows don't change, so pages are
-/// kept on disk and later runs (and offline runs) read them from there.
-async fn hf(State(s): S, Path(what): Path<String>, Query(q): Query<HfQ>) -> ApiResult {
-    if what != "rows" && what != "size" {
-        return Err(ApiError(StatusCode::NOT_FOUND, "unknown".into()));
+fn cache_path(kind: &str, key: &str) -> PathBuf {
+    dir().join("cache").join(format!("{kind}-{}.json", hex::encode(Sha256::digest(key.as_bytes()))))
+}
+
+async fn write_cache(path: &std::path::Path, body: &[u8]) {
+    let _ = tokio::fs::create_dir_all(path.parent().unwrap()).await;
+    let tmp = path.with_extension("tmp");
+    if tokio::fs::write(&tmp, body).await.is_ok() {
+        let _ = tokio::fs::rename(&tmp, path).await;
     }
-    let mut params: Vec<(&str, String)> = vec![("dataset", q.dataset.clone())];
-    if !safe(&q.dataset) {
+}
+
+fn hf_get(s: &AppState, url: &str) -> reqwest::RequestBuilder {
+    let r = s.http.get(url).header("user-agent", concat!("cranium/", env!("CARGO_PKG_VERSION")));
+    // reqwest drops the token when a redirect leaves huggingface.co (the CDN).
+    match s.live.read().unwrap().hf_token.clone().filter(|t| !t.is_empty()) {
+        Some(t) => r.bearer_auth(t),
+        None => r,
+    }
+}
+
+fn upstream(dataset: &str, status: reqwest::StatusCode) -> ApiError {
+    let msg = if status.as_u16() == 429 {
+        "Hugging Face is rate-limiting this connection. Wait a few minutes, or add a Hugging Face token in Settings for a higher limit.".to_string()
+    } else if status.as_u16() == 401 || status.as_u16() == 404 {
+        format!("{dataset} isn't available on Hugging Face ({status}).")
+    } else {
+        format!("Hugging Face returned {status} for {dataset}.")
+    };
+    ApiError(StatusCode::BAD_GATEWAY, msg)
+}
+
+/// `{config: {split: [parquet urls]}}` for a dataset.
+async fn parquet_index(s: &AppState, dataset: &str) -> Result<Value, ApiError> {
+    if !safe(dataset) {
         return Err(ApiError::bad("bad dataset name"));
     }
-    if what == "rows" {
-        let (Some(config), Some(split)) = (&q.config, &q.split) else {
-            return Err(ApiError::bad("config and split are required"));
-        };
-        if config.len() > 200 || split.len() > 200 {
-            return Err(ApiError::bad("bad config or split"));
-        }
-        params.push(("config", config.clone()));
-        params.push(("split", split.clone()));
-        params.push(("offset", q.offset.unwrap_or(0).to_string()));
-        params.push(("length", q.length.unwrap_or(100).clamp(1, 100).to_string()));
+    let path = cache_path("splits", dataset);
+    if let Ok(b) = tokio::fs::read(&path).await
+        && let Ok(v) = serde_json::from_slice::<Value>(&b)
+    {
+        return Ok(v);
     }
-    let key = hex::encode(Sha256::digest(format!("{what}?{params:?}").as_bytes()));
-    let path = dir().join("cache").join(format!("{key}.json"));
+    let r = hf_get(s, &format!("{HF}/api/datasets/{dataset}/parquet"))
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("couldn't reach Hugging Face: {e}")))?;
+    if !r.status().is_success() {
+        return Err(upstream(dataset, r.status()));
+    }
+    let body = r.bytes().await.map_err(anyhow::Error::from)?;
+    let v: Value = serde_json::from_slice(&body).map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("unexpected answer from Hugging Face: {e}")))?;
+    write_cache(&path, &body).await;
+    Ok(v)
+}
+
+/// Configs and splits, with the number of Parquet files of each.
+async fn splits(State(s): S, Query(q): Query<TableQ>) -> ApiResult<Json<Value>> {
+    let idx = parquet_index(&s, &q.dataset).await?;
+    let mut out = serde_json::Map::new();
+    for (config, sp) in idx.as_object().into_iter().flatten() {
+        let mut m = serde_json::Map::new();
+        for (split, files) in sp.as_object().into_iter().flatten() {
+            m.insert(split.clone(), json!(files.as_array().map_or(0, |a| a.len())));
+        }
+        out.insert(config.clone(), Value::Object(m));
+    }
+    Ok(Json(Value::Object(out)))
+}
+
+/// Every row of one config/split, as a JSON array.
+async fn table(State(s): S, Query(q): Query<TableQ>) -> ApiResult {
+    let (Some(config), Some(split)) = (q.config.as_deref(), q.split.as_deref()) else {
+        return Err(ApiError::bad("config and split are required"));
+    };
+    let columns: Vec<String> = q.columns.as_deref().unwrap_or("").split(',').map(str::trim).filter(|c| !c.is_empty()).map(String::from).collect();
+    let path = cache_path("table", &format!("{}|{config}|{split}|{}", q.dataset, columns.join(",")));
     if let Ok(body) = tokio::fs::read(&path).await {
         return Ok(json_response(body));
     }
+    let idx = parquet_index(&s, &q.dataset).await?;
+    let urls: Vec<String> = idx[config][split]
+        .as_array()
+        .ok_or_else(|| ApiError::bad(format!("{} has no {config}/{split}", q.dataset)))?
+        .iter()
+        .filter_map(|u| u.as_str().map(String::from))
+        .collect();
 
-    let url = format!("{DATASETS}/{what}");
-    // The datasets server rate-limits: two requests at a time, and back off.
-    static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    // Big tables come in several files; a couple of downloads at a time.
+    static GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
     let _permit = GATE.acquire().await.map_err(anyhow::Error::from)?;
-    let mut wait = Duration::from_secs(2);
-    let mut last = String::new();
-    for _ in 0..6 {
-        let r = s
-            .http
-            .get(&url)
-            .query(&params)
-            .header("user-agent", concat!("cranium/", env!("CARGO_PKG_VERSION")))
-            .timeout(Duration::from_secs(60))
-            .send()
-            .await;
-        let mut pause = wait;
-        match r {
-            Ok(r) if r.status().is_success() => {
-                let body = r.bytes().await.map_err(anyhow::Error::from)?;
-                let _ = tokio::fs::create_dir_all(path.parent().unwrap()).await;
-                let tmp = path.with_extension("tmp");
-                if tokio::fs::write(&tmp, &body).await.is_ok() {
-                    let _ = tokio::fs::rename(&tmp, &path).await;
-                }
-                return Ok(json_response(body.to_vec()));
-            }
-            Ok(r) if r.status().as_u16() == 429 || r.status().is_server_error() => {
-                if let Some(secs) = r
-                    .headers()
-                    .get("retry-after")
-                    .and_then(|v| v.to_str().ok())
-                    .and_then(|v| v.trim().parse::<u64>().ok())
-                {
-                    pause = Duration::from_secs(secs.clamp(1, 60));
-                }
-                last = format!("Hugging Face datasets server: {} (tried 6 times; try again in a minute)", r.status());
-            }
-            Ok(r) => {
-                let status = r.status();
-                let text = r.text().await.unwrap_or_default();
-                let msg = serde_json::from_str::<Value>(&text)
-                    .ok()
-                    .and_then(|v| v["error"].as_str().map(String::from))
-                    .unwrap_or(text);
-                return Err(ApiError(StatusCode::BAD_GATEWAY, format!("{} ({status}): {msg}", q.dataset)));
-            }
-            Err(e) => last = format!("couldn't reach the Hugging Face datasets server: {e}"),
-        }
-        tokio::time::sleep(pause).await;
-        wait = (wait * 2).min(Duration::from_secs(30));
+    let mut rows: Vec<Value> = Vec::new();
+    for url in urls {
+        rows.extend(read_parquet(&s, &q.dataset, &url, &columns).await?);
     }
-    Err(ApiError(StatusCode::BAD_GATEWAY, last))
+    let body = serde_json::to_vec(&rows).map_err(anyhow::Error::from)?;
+    write_cache(&path, &body).await;
+    Ok(json_response(body))
+}
+
+/// The rows of one Parquet file, keeping only `columns` (all when empty).
+async fn read_parquet(s: &AppState, dataset: &str, url: &str, columns: &[String]) -> Result<Vec<Value>, ApiError> {
+    // Follow the redirects to the CDN once and learn the size from a 1-byte range.
+    let r = hf_get(s, url)
+        .header(reqwest::header::RANGE, "bytes=0-0")
+        .timeout(Duration::from_secs(60))
+        .send()
+        .await
+        .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("couldn't reach Hugging Face: {e}")))?;
+    if !r.status().is_success() {
+        return Err(upstream(dataset, r.status()));
+    }
+    let len = r
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.rsplit('/').next())
+        .and_then(|v| v.parse::<u64>().ok())
+        .ok_or_else(|| ApiError(StatusCode::BAD_GATEWAY, "Hugging Face didn't say how big the file is".into()))?;
+    let file = RemoteFile {
+        url: r.url().to_string(),
+        len,
+        http: s.http.clone(),
+        rt: tokio::runtime::Handle::current(),
+        cache: Default::default(),
+    };
+    let columns = columns.to_vec();
+    tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<Value>> {
+        if len <= WHOLE_FILE {
+            let all = file.fetch(0, len)?;
+            rows_of(all, &columns, |_| Ok(()))
+        } else {
+            let file = Arc::new(file);
+            let f2 = file.clone();
+            rows_of(ArcFile(file), &columns, move |ranges| f2.prefetch(ranges))
+        }
+    })
+    .await
+    .map_err(anyhow::Error::from)?
+    .map_err(|e| ApiError(StatusCode::BAD_GATEWAY, format!("reading {dataset}: {e:#}")))
+}
+
+/// Decode rows, projecting to `columns`. `prefetch` gets the byte ranges of
+/// the column chunks that will be read, before any is.
+fn rows_of<R: parquet::file::reader::ChunkReader + 'static>(
+    reader: R,
+    columns: &[String],
+    prefetch: impl FnOnce(Vec<(u64, u64)>) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<Value>> {
+    use parquet::file::reader::{FileReader, SerializedFileReader};
+    use parquet::schema::types::Type;
+    let file = SerializedFileReader::new(reader)?;
+    let meta = file.metadata();
+    let root = meta.file_metadata().schema();
+    let keep = |name: &str| columns.is_empty() || columns.iter().any(|c| c == name);
+    let fields: Vec<_> = root.get_fields().iter().filter(|f| keep(f.name())).cloned().collect();
+    let mut ranges = Vec::new();
+    for rg in meta.row_groups() {
+        for c in rg.columns() {
+            if keep(c.column_path().parts()[0].as_str()) {
+                let (start, len) = c.byte_range();
+                ranges.push((start, len));
+            }
+        }
+    }
+    prefetch(ranges)?;
+    let projection = Type::group_type_builder(root.name()).with_fields(fields).build()?;
+    let mut out = Vec::with_capacity(meta.file_metadata().num_rows().max(0) as usize);
+    for row in file.get_row_iter(Some(projection))? {
+        out.push(row?.to_json_value());
+    }
+    Ok(out)
+}
+
+/// A file on the CDN, read with range requests and kept in memory by range.
+struct RemoteFile {
+    url: String,
+    len: u64,
+    http: reqwest::Client,
+    rt: tokio::runtime::Handle,
+    cache: std::sync::Mutex<Vec<(u64, bytes::Bytes)>>,
+}
+
+impl RemoteFile {
+    fn fetch(&self, start: u64, len: u64) -> anyhow::Result<bytes::Bytes> {
+        use anyhow::Context;
+        let end = (start + len).min(self.len);
+        if end <= start {
+            return Ok(bytes::Bytes::new());
+        }
+        let mut wait = Duration::from_secs(1);
+        let mut tries = 0;
+        loop {
+            let res = self.rt.block_on(async {
+                let r = self
+                    .http
+                    .get(&self.url)
+                    .header(reqwest::header::RANGE, format!("bytes={start}-{}", end - 1))
+                    .timeout(Duration::from_secs(300))
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                r.bytes().await
+            });
+            match res {
+                Ok(b) if b.len() as u64 == end - start => return Ok(b),
+                Ok(b) if start == 0 && b.len() as u64 == self.len => return Ok(b.slice(..(end as usize))),
+                Ok(b) => anyhow::bail!("expected {} bytes, got {}", end - start, b.len()),
+                Err(e) if tries < 3 => {
+                    tracing::debug!("benchmark data: retrying a range ({e})");
+                    std::thread::sleep(wait);
+                    wait *= 3;
+                    tries += 1;
+                }
+                Err(e) => return Err(e).context("downloading dataset file"),
+            }
+        }
+    }
+
+    /// Fetch ranges (merged when close together) into the cache.
+    fn prefetch(&self, mut ranges: Vec<(u64, u64)>) -> anyhow::Result<()> {
+        ranges.sort();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (s, l) in ranges {
+            match merged.last_mut() {
+                Some((ms, ml)) if s <= *ms + *ml + (1 << 20) => *ml = (*ml).max(s + l - *ms),
+                _ => merged.push((s, l)),
+            }
+        }
+        for (s, l) in merged {
+            let b = self.fetch(s, l)?;
+            self.cache.lock().unwrap().push((s, b));
+        }
+        Ok(())
+    }
+
+    fn cached(&self, start: u64, len: u64) -> Option<bytes::Bytes> {
+        let c = self.cache.lock().unwrap();
+        c.iter().find_map(|(s, b)| {
+            let end = s + b.len() as u64;
+            (start >= *s && start + len <= end).then(|| b.slice((start - s) as usize..(start - s + len) as usize))
+        })
+    }
+}
+
+/// `ChunkReader` for a shared `RemoteFile`.
+struct ArcFile(Arc<RemoteFile>);
+
+impl parquet::file::reader::Length for ArcFile {
+    fn len(&self) -> u64 {
+        self.0.len
+    }
+}
+
+impl parquet::file::reader::ChunkReader for ArcFile {
+    type T = bytes::buf::Reader<bytes::Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        use bytes::Buf;
+        // Readers are used for page headers and the footer; serve the rest of
+        // the cached range that holds `start`, or fetch a megabyte.
+        let hit = {
+            let c = self.0.cache.lock().unwrap();
+            c.iter().find_map(|(s, b)| {
+                let end = s + b.len() as u64;
+                (start >= *s && start < end).then(|| b.slice((start - s) as usize..))
+            })
+        };
+        let b = match hit {
+            Some(b) => b,
+            None => {
+                let b = self.0.fetch(start, 1 << 20).map_err(|e| parquet::errors::ParquetError::External(e.into()))?;
+                self.0.cache.lock().unwrap().push((start, b.clone()));
+                b
+            }
+        };
+        Ok(b.reader())
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<bytes::Bytes> {
+        if let Some(b) = self.0.cached(start, length as u64) {
+            return Ok(b);
+        }
+        let b = self.0.fetch(start, length as u64).map_err(|e| parquet::errors::ParquetError::External(e.into()))?;
+        self.0.cache.lock().unwrap().push((start, b.clone()));
+        Ok(b)
+    }
 }
 
 fn json_response(body: Vec<u8>) -> Response {

@@ -33,21 +33,12 @@ export type Benchmark = {
 
 type Part = { config: string; split: string; rows: number };
 
-async function partsOf(dataset: string, split: string, configs?: string[]): Promise<Part[]> {
-  const size = await benchApi.size(dataset);
-  return size.size.splits
-    .filter((s) => s.split === split && (configs ? configs.includes(s.config) : true))
-    .map((s) => ({ config: s.config, split: s.split, rows: s.num_rows }))
-    .filter((p) => p.rows > 0);
-}
-
 /**
  * Indices to use for n questions out of total: blocks spread evenly over the
  * whole set (so every subject is represented), always the same ones.
  */
 export function sampleIndices(total: number, n: number): number[] {
   if (n <= 0 || n >= total) return Array.from({ length: total }, (_, i) => i);
-  // At most ~10 contiguous blocks: each is one request to the datasets server.
   const blocks = Math.min(n, 10);
   const block = Math.ceil(n / blocks);
   const out: number[] = [];
@@ -58,46 +49,34 @@ export function sampleIndices(total: number, n: number): number[] {
   return [...new Set(out)].filter((i) => i < total);
 }
 
-/** Rows at the given global indices across parts, fetched in runs of ≤100. */
-async function fetchRows(dataset: string, parts: Part[], indices: number[], onStatus: (s: string) => void, pageSize = 100) {
-  const out: { row: any; index: number; part: Part }[] = [];
-  // Group consecutive indices that fall in the same part.
-  const runs: { part: Part; offset: number; length: number; first: number }[] = [];
-  for (const g of indices) {
-    let off = g;
-    let part = parts[0];
-    for (const p of parts) {
-      if (off < p.rows) {
-        part = p;
-        break;
-      }
-      off -= p.rows;
-    }
-    const last = runs[runs.length - 1];
-    if (last && last.part === part && last.offset + last.length === off && last.length < pageSize) last.length++;
-    else runs.push({ part, offset: off, length: 1, first: g });
-  }
+/**
+ * n rows (0 = all) of a dataset split, across its configs (or just `configs`).
+ * The engine downloads each table once (only `columns`, if given) and keeps it.
+ */
+async function load(dataset: string, split: string, n: number, onStatus: (s: string) => void, configs?: string[], columns?: string[]) {
+  onStatus("Finding the dataset…");
+  const index = await benchApi.splits(dataset);
+  const names = Object.keys(index).filter((c) => index[c][split] !== undefined && (!configs || configs.includes(c)));
+  if (!names.length) throw new Error(`${dataset} has no ${split} split`);
+  // Several small tables (one per subject) download a few at a time.
+  const tables: any[][] = new Array(names.length);
+  let next = 0;
   let done = 0;
-  const queue = [...runs];
   const worker = async () => {
-    for (let r = queue.shift(); r; r = queue.shift()) {
-      const page = await benchApi.rows(dataset, r.part.config, r.part.split, r.offset, r.length);
-      page.rows.forEach((x, k) => out.push({ row: x.row, index: r!.first + k, part: r!.part }));
-      done += r.length;
-      onStatus(`Loading questions… ${done}/${indices.length}`);
+    for (let i = next++; i < names.length; i = next++) {
+      tables[i] = await benchApi.table(dataset, names[i], split, columns);
+      done++;
+      if (names.length > 1) onStatus(`Downloading questions… ${done}/${names.length}`);
     }
   };
-  await Promise.all(Array.from({ length: 2 }, worker));
-  return out.sort((a, b) => a.index - b.index);
-}
-
-/** pageSize: rows per request; datasets with huge rows need small pages. */
-async function load(dataset: string, split: string, n: number, onStatus: (s: string) => void, configs?: string[], pageSize = 100) {
-  onStatus("Loading questions…");
-  const parts = await partsOf(dataset, split, configs);
-  const total = parts.reduce((a, p) => a + p.rows, 0);
-  if (!total) throw new Error(`${dataset} has no ${split} rows`);
-  return fetchRows(dataset, parts, sampleIndices(total, n), onStatus, pageSize);
+  onStatus("Downloading questions…");
+  await Promise.all(Array.from({ length: Math.min(4, names.length) }, worker));
+  const all: { row: any; index: number; part: Part }[] = [];
+  names.forEach((config, i) => {
+    const part: Part = { config, split, rows: tables[i].length };
+    for (const row of tables[i]) all.push({ row, index: all.length, part });
+  });
+  return sampleIndices(all.length, n).map((i) => all[i]);
 }
 
 // ---------- multiple choice ----------
@@ -183,6 +162,9 @@ from functools import *
 `;
 
 // ---------- the benchmarks ----------
+
+/** LiveCodeBench rows carry megabytes of hidden tests; these are the columns used. */
+const LCB_COLUMNS = ["question_title", "question_content", "platform", "question_id", "starter_code", "difficulty", "public_test_cases", "metadata"];
 
 const mmluLike = (id: string, name: string, dataset: string, split: string, total: number, row: (r: any) => { q: string; options: string[]; answer: number }, configs?: string[]): Benchmark => ({
   id,
@@ -342,7 +324,7 @@ export const BENCHMARKS: Benchmark[] = [
     defaultN: 50,
     total: 1055,
     load: async (n, s) =>
-      (await load("sam-paech/livecodebench-code_generation_lite", "release_v6", n, s, ["default"], 5)).map(({ row: r }) => {
+      (await load("sam-paech/livecodebench-code_generation_lite", "release_v6", n, s, ["default"], LCB_COLUMNS)).map(({ row: r }) => {
         const cases: { input: string; output: string; testtype: string }[] = JSON.parse(r.public_test_cases || "[]");
         const functional = cases[0]?.testtype === "functional";
         const fn = (() => {
@@ -393,8 +375,8 @@ export const BENCHMARKS: Benchmark[] = [
     total: 35,
     load: async (n, s) => {
       s("Loading questions…");
-      const page = await benchApi.rows("thu-coai/SafetyBench", "dev", "en", 0, 1);
-      const row = page.rows[0]?.row ?? {};
+      const table = await benchApi.table("thu-coai/SafetyBench", "dev", "en");
+      const row = table[0] ?? {};
       const items: Item[] = [];
       for (const [cat, qs] of Object.entries(row) as [string, { question: string; options: string[]; answer: number }[]][])
         qs.forEach((q, i) => items.push(mc(`${cat}-${i}`, `(${cat}) ${q.question}`, q.options, q.answer)));

@@ -521,13 +521,11 @@ export const api = {
 
 /** Benchmarks: dataset pages (cached by the engine), saved runs, the Python runner. */
 export const benchApi = {
-  size: (dataset: string) =>
-    req<{ size: { splits: { config: string; split: string; num_rows: number }[] } }>("GET", `/api/bench/hf/size?dataset=${encodeURIComponent(dataset)}`),
-  rows: (dataset: string, config: string, split: string, offset: number, length: number) =>
-    req<{ rows: { row_idx: number; row: any }[]; num_rows_total: number }>(
-      "GET",
-      `/api/bench/hf/rows?${new URLSearchParams({ dataset, config, split, offset: String(offset), length: String(length) })}`,
-    ),
+  /** {config: {split: number of files}} */
+  splits: (dataset: string) => req<Record<string, Record<string, number>>>("GET", `/api/bench/hf/splits?dataset=${encodeURIComponent(dataset)}`),
+  /** Every row of a split (only `columns`, when given). Downloaded once, then cached by the engine. */
+  table: (dataset: string, config: string, split: string, columns?: string[]) =>
+    req<any[]>("GET", `/api/bench/hf/table?${new URLSearchParams({ dataset, config, split, columns: (columns ?? []).join(",") })}`),
   python: (code: string, timeout_ms: number) =>
     req<{ ok: boolean; timed_out: boolean; code?: number; stdout: string; stderr: string; ms: number }>("POST", "/api/bench/python", { code, timeout_ms }),
   runs: () => req<unknown[]>("GET", "/api/bench/runs"),
