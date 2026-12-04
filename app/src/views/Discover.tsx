@@ -16,12 +16,14 @@ import {
   MessageSquare,
   Search,
   Sparkles,
+  Trash2,
   X,
 } from "lucide-react";
 import type { View } from "../App";
 import { HfModel, RepoFiles, Variant, api, fmtAgo, fmtBytes, fmtCount, fmtCtx, fmtParams } from "../api";
+import ConfirmButton from "../components/ConfirmButton";
 import { renderCard } from "../markdown";
-import { Pull, isActive, newChat, pausePull, pullModel, useStore } from "../store";
+import { Pull, cancelPull, isActive, newChat, pausePull, pullModel, useStore } from "../store";
 
 type Category = "all" | "chat" | "vision" | "code" | "reasoning" | "moe" | "embedding";
 type SizeBucket = "any" | "tiny" | "small" | "medium" | "large";
@@ -647,9 +649,21 @@ function FilesTab({
                     <Download size={14} /> {p?.state === "paused" ? "Resume" : p?.state === "failed" ? "Retry" : "Get"}
                   </button>
                 )}
-                <button className="icon-btn" title={`Copy “cranium pull ${v.name}”`} onClick={() => copy(v)}>
-                  {copied === v.name ? <Check size={12} /> : <Copy size={12} />}
-                </button>
+                <div className="row gap4">
+                  {p && !installed && (
+                    <ConfirmButton
+                      title="Cancel and delete what's downloaded"
+                      icon={<Trash2 size={12} />}
+                      question={`Cancel and delete ${fmtBytes(p.completed)}?`}
+                      action="Cancel download"
+                      skip={p.completed < 50e6}
+                      onConfirm={() => cancelPull(v.name)}
+                    />
+                  )}
+                  <button className="icon-btn" title={`Copy “cranium pull ${v.name}”`} onClick={() => copy(v)}>
+                    {copied === v.name ? <Check size={12} /> : <Copy size={12} />}
+                  </button>
+                </div>
               </div>
             </div>
           );

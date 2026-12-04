@@ -1,5 +1,6 @@
 import RequestDialog from "../components/RequestDialog";
 import ModelSettingsDialog from "../components/ModelSettingsDialog";
+import ConfirmButton from "../components/ConfirmButton";
 import { useEffect, useRef, useState } from "react";
 import { Power, RotateCw, ScrollText, SlidersHorizontal, X } from "lucide-react";
 import { MemoryInfo, Running as R, StatsSnapshot, api, fmtBytes, fmtDuration, memoryLabel, shortName } from "../api";
@@ -20,7 +21,6 @@ export default function Running() {
 
   /** Unload and load again with the model's current settings. */
   const reload = async (m: R) => {
-    if (m.active_requests > 0 && !confirm(`${shortName(m.name)} is answering ${m.active_requests} request(s). Reloading cancels them. Reload anyway?`)) return;
     setReloading((s) => new Set(s).add(m.name));
     setErrors(({ [m.name]: _, ...rest }) => rest);
     try {
@@ -129,9 +129,20 @@ export default function Running() {
                       <SlidersHorizontal size={14} /> Settings
                     </button>
                   )}
-                  <button className="btn sm" disabled={reloading.has(m.name)} onClick={() => reload(m)} title="Unload and load again">
-                    {reloading.has(m.name) ? <span className="spinner" /> : <RotateCw size={14} />} Reload
-                  </button>
+                  <ConfirmButton
+                    className="btn sm"
+                    disabled={reloading.has(m.name)}
+                    title="Unload and load again"
+                    icon={
+                      <>
+                        {reloading.has(m.name) ? <span className="spinner" /> : <RotateCw size={14} />} Reload
+                      </>
+                    }
+                    skip={m.active_requests === 0}
+                    question={`Answering ${m.active_requests} request${m.active_requests === 1 ? "" : "s"}; reloading cancels ${m.active_requests === 1 ? "it" : "them"}.`}
+                    action="Reload anyway"
+                    onConfirm={() => reload(m)}
+                  />
                   <button className="btn sm" onClick={() => api.unload(m.name).catch(() => {})}>
                     <Power size={14} /> Unload
                   </button>

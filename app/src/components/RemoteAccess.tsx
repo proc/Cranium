@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { AlertTriangle, Check, Copy, ExternalLink, Globe, KeyRound, Lock, Plus, Trash2 } from "lucide-react";
 import { Config, PublicCfg, PublicInfo, api, inWeb } from "../api";
+import ConfirmButton from "./ConfirmButton";
 
 const MODES: { id: PublicCfg["mode"]; name: string; blurb: string }[] = [
   { id: "tailscale", name: "Tailscale Funnel", blurb: "Stable https://<machine>.ts.net address. No router setup, works behind any network." },
@@ -336,9 +337,14 @@ function WebAccess({ info, url, onChange }: { info: PublicInfo; url: string; onC
             {set ? "Change password" : "Set password"}
           </button>
           {set && (
-            <button className="btn ghost sm" disabled={busy} onClick={() => confirm("Turn off web sign-in? Every browser will be signed out.") && save(null)}>
-              Turn off web access
-            </button>
+            <ConfirmButton
+              className="btn ghost sm"
+              disabled={busy}
+              icon="Turn off web access"
+              question="Turn off web sign-in? Every browser will be signed out."
+              action="Turn off"
+              onConfirm={() => save(null)}
+            />
           )}
         </div>
       )}

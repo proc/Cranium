@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Trash2 } from "lucide-react";
 import { Config, KvCacheInfo, api, fmtBytes } from "../api";
+import ConfirmButton from "./ConfirmButton";
 
 /** Settings for the paged KV cache MLX models keep on disk. */
 export default function KvCache({ cfg, up }: { cfg: Config; up: (patch: Partial<Config>) => void }) {
@@ -13,10 +14,12 @@ export default function KvCache({ cfg, up }: { cfg: Config; up: (patch: Partial<
     load();
   }, []);
 
+  const what = info
+    ? [info.bytes > 0 && `${fmtBytes(info.bytes)} on disk`, info.ram_bytes > 0 && `${fmtBytes(info.ram_bytes)} in loaded models' memory`].filter(Boolean).join(" and ")
+    : "";
+
   const clear = async () => {
     if (!info) return;
-    const what = [info.bytes > 0 && `${fmtBytes(info.bytes)} on disk`, info.ram_bytes > 0 && `${fmtBytes(info.ram_bytes)} in loaded models' memory`].filter(Boolean).join(" and ");
-    if (!confirm(`Clear the MLX prompt cache${what ? ` (${what})` : ""}? Prompts seen before will be processed again.`)) return;
     setBusy(true);
     try {
       const r = await api.clearKvCache();
@@ -71,9 +74,19 @@ export default function KvCache({ cfg, up }: { cfg: Config; up: (patch: Partial<
             {info.pages === 0 ? "Nothing on disk" : `${fmtBytes(info.bytes)} on disk of ${fmtBytes(info.limit_bytes)} · ${(info.pages * 256).toLocaleString()} tokens`}
             {info.ram_sequences > 0 && ` · ${fmtBytes(info.ram_bytes)} in memory (${info.ram_sequences} prompt${info.ram_sequences === 1 ? "" : "s"})`}
           </span>
-          <button className="btn sm" disabled={busy || (info.pages === 0 && info.ram_sequences === 0)} onClick={clear} title="Empty the prompt cache in loaded MLX models' memory and on disk">
-            <Trash2 size={14} /> Clear prompt cache
-          </button>
+          <ConfirmButton
+            className="btn sm"
+            disabled={busy || (info.pages === 0 && info.ram_sequences === 0)}
+            title="Empty the prompt cache in loaded MLX models' memory and on disk"
+            icon={
+              <>
+                <Trash2 size={14} /> Clear prompt cache
+              </>
+            }
+            question={`Clear${what ? ` ${what}` : " the cache"}? Prompts seen before will be processed again.`}
+            action="Clear"
+            onConfirm={clear}
+          />
         </div>
       )}
       {info && info.models.length > 1 && (

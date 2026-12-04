@@ -9,6 +9,8 @@ export default function ModelSettingsDialog({ model, onClose }: { model: Model; 
   const [loaded, setLoaded] = useState<boolean | null>(null);
   const [error, setError] = useState<string | null>(null);
   const dirty = useRef(false);
+  // Asking whether to throw away unsaved changes before closing.
+  const [discarding, setDiscarding] = useState(false);
   const mlx = model.details.format === "mlx";
   const d = model.details;
 
@@ -21,12 +23,12 @@ export default function ModelSettingsDialog({ model, onClose }: { model: Model; 
   }, [model.name]);
 
   const close = () => {
-    if (dirty.current && !confirm("Discard your unsaved changes to this model's settings?")) return;
+    if (dirty.current) return setDiscarding(true);
     onClose();
   };
 
   useEffect(() => {
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && close();
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && (discarding ? setDiscarding(false) : close());
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   });
@@ -61,6 +63,17 @@ export default function ModelSettingsDialog({ model, onClose }: { model: Model; 
             <X size={16} />
           </button>
         </div>
+        {discarding && (
+          <div className="banner warn row gap" style={{ margin: 16 }}>
+            <span className="grow">You have unsaved changes to this model's settings.</span>
+            <button className="btn danger sm" onClick={onClose}>
+              Discard
+            </button>
+            <button className="btn ghost sm" autoFocus onClick={() => setDiscarding(false)}>
+              Keep editing
+            </button>
+          </div>
+        )}
         {error && <div className="banner err" style={{ margin: 16 }}>{error}</div>}
         {!info && !error && <div className="muted pad">Loading settings…</div>}
         {info && <ModelSettings key={model.name} model={model} info={info} mlx={mlx} loaded={loaded} onDirtyChange={(v) => {

@@ -1,7 +1,8 @@
 import { CheckCircle2, Compass, Download, MessageSquare, Pause, Play, RotateCw, Trash2, WifiOff, X, XCircle } from "lucide-react";
 import type { View } from "../App";
+import ConfirmButton from "../components/ConfirmButton";
 import { fmtAgo, fmtBytes } from "../api";
-import { Pull, cancelPull, clearFinishedPulls, isActive, newChat, pausePull, pullModel, useStore } from "../store";
+import { Pull, cancelPull, clearFinishedPulls, deleteDownloadedModel, isActive, newChat, pausePull, pullModel, useStore } from "../store";
 
 /** Every model download, wherever it was started. They run in the engine. */
 export default function Downloads({ go }: { go: (v: View) => void }) {
@@ -168,19 +169,27 @@ function Row({ p, go }: { p: Pull; go: (v: View) => void }) {
           </button>
         )}
         {p.state === "done" ? (
-          <button className="icon-btn" title="Remove from list" onClick={() => cancelPull(p.name)}>
-            <X size={14} />
-          </button>
+          <>
+            <ConfirmButton
+              title="Delete model from disk"
+              icon={<Trash2 size={14} />}
+              question={`Delete and free ${fmtBytes(p.total)}?`}
+              action="Delete"
+              onConfirm={() => deleteDownloadedModel(p.name)}
+            />
+            <button className="icon-btn" title="Remove from list (keep the model)" onClick={() => cancelPull(p.name)}>
+              <X size={14} />
+            </button>
+          </>
         ) : (
-          <button
-            className="icon-btn"
+          <ConfirmButton
             title="Cancel and delete what's downloaded"
-            onClick={() => {
-              if (p.completed < 50e6 || confirm(`Cancel ${p.name}? The ${fmtBytes(p.completed)} downloaded so far will be deleted.`)) cancelPull(p.name);
-            }}
-          >
-            <Trash2 size={14} />
-          </button>
+            icon={<Trash2 size={14} />}
+            question={`Cancel and delete ${fmtBytes(p.completed)}?`}
+            action="Cancel download"
+            skip={p.completed < 50e6}
+            onConfirm={() => cancelPull(p.name)}
+          />
         )}
       </div>
     </div>

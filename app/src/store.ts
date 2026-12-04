@@ -440,6 +440,18 @@ export async function cancelPull(name: string) {
 
 export const dismissPull = cancelPull;
 
+/** Delete a finished download's model files, then drop it from the list. */
+export async function deleteDownloadedModel(name: string) {
+  try {
+    await api.remove(name);
+  } catch (e: any) {
+    // Already deleted elsewhere (e.g. from Models): just forget the entry.
+    if (!/not found/i.test(e?.message ?? "")) throw e;
+  }
+  await api.downloadRemove(name);
+  await Promise.all([refreshModels(), refreshPulls()]);
+}
+
 export async function clearFinishedPulls() {
   await api.downloadsClear();
   await refreshPulls();
