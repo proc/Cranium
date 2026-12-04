@@ -272,7 +272,7 @@ fn ui_file(path: &str) -> Option<(Vec<u8>, String)> {
 }
 
 const CSP: &str = "default-src 'self'; connect-src 'self'; img-src 'self' data: blob: https:; \
-style-src 'self' 'unsafe-inline'; font-src 'self' data:; worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'";
+style-src 'self' 'unsafe-inline'; font-src 'self' data:; frame-ancestors 'none'; base-uri 'none'";
 
 fn file_response(body: Vec<u8>, mime: &str, cache: &'static str) -> Response {
     let mut r = body.into_response();

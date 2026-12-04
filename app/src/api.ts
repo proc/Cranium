@@ -519,6 +519,22 @@ export const api = {
   chat: (body: unknown, signal?: AbortSignal) => stream("/api/chat", body, signal),
 };
 
+/** Benchmarks: dataset pages (cached by the engine), saved runs, the Python runner. */
+export const benchApi = {
+  size: (dataset: string) =>
+    req<{ size: { splits: { config: string; split: string; num_rows: number }[] } }>("GET", `/api/bench/hf/size?dataset=${encodeURIComponent(dataset)}`),
+  rows: (dataset: string, config: string, split: string, offset: number, length: number) =>
+    req<{ rows: { row_idx: number; row: any }[]; num_rows_total: number }>(
+      "GET",
+      `/api/bench/hf/rows?${new URLSearchParams({ dataset, config, split, offset: String(offset), length: String(length) })}`,
+    ),
+  python: (code: string, timeout_ms: number) =>
+    req<{ ok: boolean; timed_out: boolean; code?: number; stdout: string; stderr: string; ms: number }>("POST", "/api/bench/python", { code, timeout_ms }),
+  runs: () => req<unknown[]>("GET", "/api/bench/runs"),
+  saveRun: (id: string, run: unknown) => req("PUT", `/api/bench/runs/${id}`, run),
+  deleteRun: (id: string) => req("DELETE", `/api/bench/runs/${id}`),
+};
+
 /** Open a web link in the user's browser. */
 export async function openUrl(url: string) {
   if (inTauri) await invoke("open_url", { url });

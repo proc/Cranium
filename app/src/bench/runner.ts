@@ -1,26 +1,26 @@
-// Runs benchmark suites against models through the engine's /api/chat, grades
-// the replies and keeps the results (in localStorage) for comparison.
+// Runs benchmarks against a model through the engine's /api/chat, a batch of
+// questions at a time, grades the replies and saves runs in the engine.
 
 import { useSyncExternalStore } from "react";
-import { api } from "../api";
+import { api, benchApi } from "../api";
 import { uid } from "../store";
-import { Grade, Reply, SUITES, Test, suiteById } from "./suites";
-
-export type Think = "default" | "off" | "on";
+import { Item, benchmarkById } from "./datasets";
+import { Grade, Reply } from "./suites";
 
 export type RunConfig = {
-  models: string[];
-  suites: string[];
-  think: Think;
-  temperature: number;
-  maxTokens: number;
+  model: string;
+  batch: number;
+  think: boolean;
+  /** Benchmarks and how many questions each (0 = all). */
+  benches: { id: string; n: number }[];
 };
 
-export type TestResult = {
-  suite: string;
-  test: string;
+export type Result = {
+  bench: string;
+  item: string;
   score: number;
   notes: string[];
+  prompt: string;
   content: string;
   thinking?: string;
   toolCalls?: Reply["toolCalls"];
@@ -32,30 +32,24 @@ export type TestResult = {
   ms: number;
 };
 
-export type ModelRun = {
-  model: string;
-  results: TestResult[];
-  /** Set while it runs or when it was stopped before finishing. */
-  incomplete?: boolean;
-};
-
 export type BenchRun = {
   id: string;
   started: number;
   finished: number | null;
   config: RunConfig;
-  models: ModelRun[];
+  results: Result[];
+  /** Benchmarks that couldn't run (dataset unreachable, no Python…). */
+  failed?: Record<string, string>;
+  stopped?: boolean;
 };
 
-export type Progress = { runId: string; model: string; suite: string; test: string; done: number; total: number };
+export type Progress = { runId: string; bench: string; status: string; done: number; total: number; overall: [number, number] };
 
-type State = { runs: BenchRun[]; progress: Progress | null; controller: AbortController | null };
+type State = { runs: BenchRun[]; loaded: boolean; progress: Progress | null; controller: AbortController | null };
 
-const KEY = "cranium.benchmarks";
-const KEEP = 40;
-const MAX_TEXT = 12000;
+const MAX_TEXT = 6000;
 
-let state: State = { runs: load(), progress: null, controller: null };
+let state: State = { runs: [], loaded: false, progress: null, controller: null };
 const listeners = new Set<() => void>();
 
 function set(p: Partial<State>) {
@@ -73,24 +67,14 @@ export function useBench<T>(sel: (s: State) => T): T {
   );
 }
 
-function load(): BenchRun[] {
+export async function loadRuns() {
+  if (state.loaded) return;
   try {
-    const v = JSON.parse(localStorage.getItem(KEY) ?? "[]");
-    return Array.isArray(v) ? v : [];
-  } catch {
-    return [];
-  }
-}
-
-function save() {
-  const runs = state.runs.slice(0, KEEP);
-  try {
-    localStorage.setItem(KEY, JSON.stringify(runs));
-  } catch {
-    // Over quota: drop the oldest half and try once more.
-    try {
-      localStorage.setItem(KEY, JSON.stringify(runs.slice(0, Math.ceil(runs.length / 2))));
-    } catch {}
+    const runs = (await benchApi.runs()) as BenchRun[];
+    set({ runs: [...state.runs.filter((r) => !runs.some((x) => x.id === r.id)), ...runs], loaded: true });
+  } catch (e) {
+    console.error("loading benchmark runs failed", e);
+    set({ loaded: true });
   }
 }
 
@@ -98,14 +82,21 @@ function updateRun(id: string, f: (r: BenchRun) => BenchRun) {
   set({ runs: state.runs.map((r) => (r.id === id ? f(r) : r)) });
 }
 
-export function deleteRun(id: string) {
-  set({ runs: state.runs.filter((r) => r.id !== id) });
-  save();
+// Saving a big run on every answer would be wasteful: at most every 3 s.
+const saveTimers: Record<string, number> = {};
+function save(id: string, now = false) {
+  clearTimeout(saveTimers[id]);
+  const go = () => {
+    const run = state.runs.find((r) => r.id === id);
+    if (run) benchApi.saveRun(id, run).catch((e) => console.error("saving benchmark run failed", e));
+  };
+  if (now) go();
+  else saveTimers[id] = window.setTimeout(go, 3000);
 }
 
-export function clearRuns() {
-  set({ runs: state.runs.filter((r) => r.finished === null) });
-  save();
+export async function deleteRun(id: string) {
+  await benchApi.deleteRun(id);
+  set({ runs: state.runs.filter((r) => r.id !== id) });
 }
 
 export function stopRun() {
@@ -114,85 +105,99 @@ export function stopRun() {
 
 // ---------- scoring ----------
 
-/** Average score (0–1) per suite, and overall as the mean of the suites. */
-export function scoresOf(m: ModelRun): { bySuite: Record<string, number>; overall: number | null } {
-  const bySuite: Record<string, number> = {};
-  for (const s of SUITES) {
-    const rs = m.results.filter((r) => r.suite === s.id);
-    if (rs.length) bySuite[s.id] = rs.reduce((a, r) => a + r.score, 0) / rs.length;
+/** Accuracy (0–1) per benchmark and how many questions it covered. */
+export function scoresOf(results: Result[]) {
+  const by: Record<string, { score: number; n: number; ms: number }> = {};
+  for (const r of results) {
+    const e = (by[r.bench] ??= { score: 0, n: 0, ms: 0 });
+    e.score += r.score;
+    e.n++;
+    e.ms += r.ms;
   }
-  const vals = Object.values(bySuite);
-  return { bySuite, overall: vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null };
+  for (const e of Object.values(by)) e.score /= e.n;
+  const vals = Object.values(by).map((e) => e.score);
+  return { by, overall: vals.length ? vals.reduce((a, b) => a + b, 0) / vals.length : null };
 }
 
-export function speedOf(m: ModelRun) {
-  const gen = m.results.reduce((a, r) => a + r.genTokens, 0);
-  const genMs = m.results.reduce((a, r) => a + r.genMs, 0);
-  const prompt = m.results.reduce((a, r) => a + r.promptTokens, 0);
-  const promptMs = m.results.reduce((a, r) => a + r.promptMs, 0);
-  const ms = m.results.reduce((a, r) => a + r.ms, 0);
+export function speedOf(results: Result[]) {
+  const sum = (f: (r: Result) => number) => results.reduce((a, r) => a + f(r), 0);
+  const genMs = sum((r) => r.genMs);
+  const promptMs = sum((r) => r.promptMs);
   return {
-    genTps: genMs > 0 ? gen / (genMs / 1000) : null,
-    promptTps: promptMs > 0 ? prompt / (promptMs / 1000) : null,
-    genTokens: gen,
-    ms,
+    genTps: genMs > 0 ? sum((r) => r.genTokens) / (genMs / 1000) : null,
+    promptTps: promptMs > 0 ? sum((r) => r.promptTokens) / (promptMs / 1000) : null,
+    genTokens: sum((r) => r.genTokens),
   };
 }
 
 // ---------- running ----------
 
-export function testCount(suites: string[]) {
-  return suites.reduce((a, id) => a + (suiteById(id)?.tests.length ?? 0), 0);
-}
-
 export async function startRun(cfg: RunConfig) {
   if (state.controller) return;
   const controller = new AbortController();
-  const run: BenchRun = { id: uid(), started: Date.now(), finished: null, config: cfg, models: cfg.models.map((model) => ({ model, results: [], incomplete: true })) };
-  const total = cfg.models.length * testCount(cfg.suites);
-  set({ runs: [run, ...state.runs], controller, progress: { runId: run.id, model: cfg.models[0], suite: "", test: "", done: 0, total } });
-  let done = 0;
+  const signal = controller.signal;
+  const run: BenchRun = { id: uid().replace(/[^a-z0-9]/gi, ""), started: Date.now(), finished: null, config: cfg, results: [] };
+  set({ runs: [run, ...state.runs], controller });
+  const benches = cfg.benches.filter((b) => benchmarkById(b.id));
+  const progress = (p: Omit<Progress, "runId" | "overall">, i: number) =>
+    set({ progress: { runId: run.id, ...p, overall: [i, benches.length] } });
+
   try {
-    for (const model of cfg.models) {
-      for (const sid of cfg.suites) {
-        const suite = suiteById(sid);
-        if (!suite) continue;
-        for (const test of suite.tests) {
-          if (controller.signal.aborted) throw new DOMException("stopped", "AbortError");
-          set({ progress: { runId: run.id, model, suite: suite.name, test: test.title, done, total } });
-          const result = await runTest(model, sid, test, cfg, controller.signal);
-          done++;
-          updateRun(run.id, (r) => ({ ...r, models: r.models.map((m) => (m.model === model ? { ...m, results: [...m.results, result] } : m)) }));
-          save();
-        }
+    for (const [i, b] of benches.entries()) {
+      const bench = benchmarkById(b.id)!;
+      if (signal.aborted) break;
+      progress({ bench: bench.name, status: "Loading questions…", done: 0, total: 0 }, i);
+      let items: Item[];
+      try {
+        items = await bench.load(b.n, (status) => progress({ bench: bench.name, status, done: 0, total: 0 }, i));
+      } catch (e: any) {
+        updateRun(run.id, (r) => ({ ...r, failed: { ...r.failed, [bench.id]: String(e?.message ?? e) } }));
+        continue;
       }
-      updateRun(run.id, (r) => ({ ...r, models: r.models.map((m) => (m.model === model ? { ...m, incomplete: undefined } : m)) }));
+      let done = 0;
+      const queue = [...items];
+      const worker = async () => {
+        for (let item = queue.shift(); item && !signal.aborted; item = queue.shift()) {
+          let result: Result;
+          try {
+            result = await runItem(bench.id, item, cfg, signal);
+          } catch (e: any) {
+            if (e?.name === "AbortError") return;
+            throw e;
+          }
+          done++;
+          updateRun(run.id, (r) => ({ ...r, results: [...r.results, result] }));
+          progress({ bench: bench.name, status: "", done, total: items.length }, i);
+          save(run.id);
+        }
+      };
+      progress({ bench: bench.name, status: "", done: 0, total: items.length }, i);
+      await Promise.all(Array.from({ length: Math.max(1, cfg.batch) }, worker));
     }
   } catch (e: any) {
     if (e?.name !== "AbortError") console.error(e);
   } finally {
-    // Models that never started are dropped; a model cut off mid-way stays marked incomplete.
-    updateRun(run.id, (r) => ({ ...r, finished: Date.now(), models: r.models.filter((m) => m.results.length > 0) }));
+    updateRun(run.id, (r) => ({ ...r, finished: Date.now(), stopped: signal.aborted || undefined }));
     set({ controller: null, progress: null });
-    save();
+    save(run.id, true);
   }
 }
 
-async function runTest(model: string, suite: string, test: Test, cfg: RunConfig, signal: AbortSignal): Promise<TestResult> {
+async function runItem(bench: string, item: Item, cfg: RunConfig, signal: AbortSignal): Promise<Result> {
   const messages: { role: string; content: string }[] = [];
-  if (test.system) messages.push({ role: "system", content: test.system });
-  messages.push({ role: "user", content: test.prompt });
+  if (item.system) messages.push({ role: "system", content: item.system });
+  messages.push({ role: "user", content: item.prompt });
   const body: Record<string, unknown> = {
-    model,
+    model: cfg.model,
     messages,
     stream: true,
-    options: { temperature: cfg.temperature, num_predict: cfg.maxTokens, seed: 42 },
+    think: cfg.think,
+    options: { temperature: 0, seed: 42, num_predict: cfg.think ? 16384 : (item.maxTokens ?? 2048) },
   };
-  if (cfg.think !== "default") body.think = cfg.think === "on";
-  if (test.tools) body.tools = test.tools;
+  if (item.tools) body.tools = item.tools;
 
   const reply: Reply = { content: "", thinking: "", toolCalls: [] };
-  const base = { suite, test: test.id, promptTokens: 0, genTokens: 0, genMs: 0, promptMs: 0 };
+  const base = { bench, item: item.id, prompt: clip(item.prompt), promptTokens: 0, genTokens: 0, genMs: 0, promptMs: 0 };
   const t0 = performance.now();
   try {
     const events = await api.chat(body, signal);
@@ -224,16 +229,16 @@ async function runTest(model: string, suite: string, test: Test, cfg: RunConfig,
   }
   const ms = performance.now() - t0;
 
+  // Models that think inline (no separate channel) leave <think>…</think> in the reply.
+  reply.content = reply.content.replace(/^[\s\S]*?<\/think>/, "").trim() || reply.content;
   let grade: Grade;
   if (!reply.content.trim() && reply.thinking && !reply.toolCalls.length) {
-    grade = { score: 0, notes: ["no answer: the model ran out of tokens while thinking (raise Max tokens)"] };
-  } else if (test.code) {
-    grade = await gradeCode(reply.content, test.code.fn, test.code.cases);
+    grade = { score: 0, notes: ["no answer: the model ran out of tokens while thinking"] };
   } else {
     try {
-      grade = test.grade ? test.grade(reply) : { score: 0, notes: ["no grader"] };
+      grade = await item.grade(reply);
     } catch (e: any) {
-      grade = { score: 0, notes: [`grader error: ${e?.message ?? e}`] };
+      grade = { score: 0, notes: [`grading failed: ${e?.message ?? e}`] };
     }
   }
   return {
@@ -247,81 +252,4 @@ async function runTest(model: string, suite: string, test: Test, cfg: RunConfig,
   };
 }
 
-const clip = (s: string) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT) + "\n…(cut)" : s);
-
-// ---------- code sandbox ----------
-
-/** The code in a reply: the longest fenced block, or the whole reply. */
-export function extractCode(text: string): string {
-  const blocks = [...text.matchAll(/```[\w+-]*\s*\n([\s\S]*?)```/g)].map((m) => m[1]);
-  const code = blocks.length ? blocks.sort((a, b) => b.length - a.length)[0] : text;
-  return code.replace(/^\s*export\s+(default\s+)?/gm, "");
-}
-
-/**
- * Run model-written code in a throwaway worker with no network access, and
- * compare the function's results on each case. The code is the worker's own
- * script (not eval'd), so it works under a CSP without 'unsafe-eval'.
- */
-function gradeCode(reply: string, fn: string, cases: [unknown[], unknown][]): Promise<Grade> {
-  const code = extractCode(reply);
-  if (!code.trim()) return Promise.resolve({ score: 0, notes: ["no code in the reply"] });
-  const src = `
-for (const k of ["fetch", "XMLHttpRequest", "WebSocket", "EventSource", "importScripts", "indexedDB", "caches", "BroadcastChannel", "Worker"]) {
-  try { Object.defineProperty(self, k, { value: undefined }); } catch (e) {}
-}
-var module = { exports: {} }, exports = module.exports;
-var __bench_fn;
-(function () {
-${code}
-;__bench_fn = typeof ${fn} === "function" ? ${fn} : (typeof module.exports === "function" ? module.exports : module.exports.${fn});
-})();
-(function () {
-  const cases = ${JSON.stringify(cases)};
-  if (typeof __bench_fn !== "function") { postMessage({ fatal: "function ${fn} is not defined" }); return; }
-  const norm = (v) => JSON.stringify(v, (k, x) => (typeof x === "bigint" ? Number(x) : x));
-  const out = cases.map(([args, want]) => {
-    try {
-      const got = __bench_fn(...JSON.parse(JSON.stringify(args)));
-      return { ok: norm(got) === norm(want), args, want, got: norm(got) };
-    } catch (e) {
-      return { ok: false, args, want, got: "threw " + (e && e.message || e) };
-    }
-  });
-  postMessage({ out });
-})();
-`;
-  return new Promise((resolve) => {
-    let url = "";
-    let w: Worker;
-    const finish = (g: Grade) => {
-      clearTimeout(timer);
-      w?.terminate();
-      URL.revokeObjectURL(url);
-      resolve(g);
-    };
-    const timer = setTimeout(() => finish({ score: 0, notes: ["timed out after 5 s (infinite loop or too slow)"] }), 5000);
-    try {
-      url = URL.createObjectURL(new Blob([src], { type: "text/javascript" }));
-      w = new Worker(url);
-    } catch (e: any) {
-      return finish({ score: 0, notes: [`couldn't start the sandbox: ${e?.message ?? e}`] });
-    }
-    w.onerror = (e) => {
-      e.preventDefault();
-      finish({ score: 0, notes: [`error: ${e.message || "the code doesn't compile"}`] });
-    };
-    w.onmessage = (e) => {
-      if (e.data.fatal) return finish({ score: 0, notes: [e.data.fatal] });
-      const out: { ok: boolean; args: unknown[]; want: unknown; got: string }[] = e.data.out;
-      const ok = out.filter((o) => o.ok).length;
-      finish({
-        score: ok / out.length,
-        notes: [
-          `${ok}/${out.length} test cases pass`,
-          ...out.filter((o) => !o.ok).map((o) => `✗ ${fn}(${JSON.stringify(o.args).slice(1, -1)}) → ${String(o.got).slice(0, 80)}, expected ${JSON.stringify(o.want)}`),
-        ],
-      });
-    };
-  });
-}
+const clip = (s: string) => (s.length > MAX_TEXT ? s.slice(0, MAX_TEXT / 2) + "\n…\n" + s.slice(-MAX_TEXT / 2) : s);

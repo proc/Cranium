@@ -20,16 +20,13 @@ export type Test = {
   prompt: string;
   system?: string;
   tools?: Tool[];
-  /** Instead of `grade`: run the reply's code against these cases. */
-  code?: { fn: string; cases: [unknown[], unknown][] };
-  grade?: (r: Reply) => Grade;
+  grade: (r: Reply) => Grade;
 };
 
 export type Suite = {
   id: string;
   name: string;
-  /** For table headers. */
-  short: string;
+  category: "Instructions" | "Tools" | "Long context";
   blurb: string;
   tests: Test[];
 };
@@ -53,29 +50,6 @@ export function finalAnswer(text: string): string {
     .replace(/\\boxed\{([^}]*)\}/, "$1")
     .replace(/^[\s$]+|[\s.$!]+$/g, "")
     .trim();
-}
-
-function answerIs(expected: string | number) {
-  return (r: Reply): Grade => {
-    const got = finalAnswer(r.content);
-    if (typeof expected === "number") {
-      const n = got.replace(/,/g, "").match(/-?\d+(\.\d+)?/);
-      const v = n ? parseFloat(n[0]) : NaN;
-      return pass(Math.abs(v - expected) < 1e-6, `expected ${expected}, got "${got || "(nothing)"}"`);
-    }
-    const g = got.toLowerCase().replace(/[^a-z0-9 ]/g, "").trim();
-    const e = expected.toLowerCase();
-    return pass(g === e || g.split(/\s+/).includes(e), `expected "${expected}", got "${got || "(nothing)"}"`);
-  };
-}
-
-function choiceIs(letter: string) {
-  return (r: Reply): Grade => {
-    const got = finalAnswer(r.content);
-    const m = got.match(/\b([A-D])\b/) ?? got.match(/^\(?([A-D])\)?/i);
-    const g = m ? m[1].toUpperCase() : "";
-    return pass(g === letter, `expected ${letter}, got "${got || "(nothing)"}"`);
-  };
 }
 
 const words = (s: string) => s.trim().split(/\s+/).filter(Boolean);
@@ -119,33 +93,10 @@ const lc = (v: unknown) => String(v ?? "").toLowerCase();
 
 // ---------- suites ----------
 
-const ANSWER = "\n\nThink it through, then give the final answer on its own last line as `ANSWER: <answer>`.";
-
-const reasoning: Suite = {
-  id: "reasoning",
-  name: "Reasoning",
-  short: "Reasoning",
-  blurb: "Math word problems, logic puzzles and trick questions with one right answer.",
-  tests: [
-    { id: "bat-ball", title: "Bat and ball", prompt: "A bat and a ball cost $1.10 in total. The bat costs $1.00 more than the ball. How many cents does the ball cost?" + ANSWER, grade: answerIs(5) },
-    { id: "widgets", title: "Machines and widgets", prompt: "If 5 machines take 5 minutes to make 5 widgets, how many minutes would 100 machines take to make 100 widgets?" + ANSWER, grade: answerIs(5) },
-    { id: "lily", title: "Lily pads", prompt: "A patch of lily pads doubles in size every day. It takes 48 days to cover the whole lake. How many days does it take to cover half the lake?" + ANSWER, grade: answerIs(47) },
-    { id: "order", title: "Ordering", prompt: "Alice is older than Bob. Carol is younger than Bob. Dave is older than Alice. Who is the second youngest? Answer with a name." + ANSWER, grade: answerIs("bob") },
-    { id: "strawberry", title: "Letter count", prompt: 'How many times does the letter "r" appear in the word "strawberry"?' + ANSWER, grade: answerIs(3) },
-    { id: "arith", title: "Arithmetic", prompt: "What is 17 × 24 − 13²?" + ANSWER, grade: answerIs(239) },
-    { id: "minutes", title: "Elapsed time", prompt: "A train leaves at 9:40 and arrives at 13:15 the same day. How many minutes long is the trip?" + ANSWER, grade: answerIs(215) },
-    { id: "sum35", title: "Multiples of 3 or 5", prompt: "What is the sum of all integers from 1 to 100 inclusive that are divisible by 3 or by 5?" + ANSWER, grade: answerIs(2418) },
-    { id: "sisters", title: "Sally's sisters", prompt: "Sally (a girl) has 3 brothers. Each of her brothers has 2 sisters. How many sisters does Sally have?" + ANSWER, grade: answerIs(1) },
-    { id: "weekday", title: "Day of the week", prompt: "Today is Wednesday. What day of the week will it be 100 days from today? Answer with the day's name." + ANSWER, grade: answerIs("friday") },
-    { id: "snail", title: "Snail in a well", prompt: "A snail is at the bottom of a 10 metre well. Each day it climbs up 3 metres and each night it slides back 2 metres. On which day does it reach the top?" + ANSWER, grade: answerIs(8) },
-    { id: "sequence", title: "Sequence", prompt: "What number comes next: 2, 6, 12, 20, 30, ?" + ANSWER, grade: answerIs(42) },
-  ],
-};
-
 const instruction: Suite = {
   id: "instruction",
   name: "Instruction following",
-  short: "Instructions",
+  category: "Instructions",
   blurb: "Verifiable format constraints: casing, length, structure, exact wording.",
   tests: [
     {
@@ -269,104 +220,12 @@ const instruction: Suite = {
   ],
 };
 
-const CODE = "\n\nWrite it in plain JavaScript (no TypeScript, no imports). Reply with only the code in one ```javascript block.";
-
-const coding: Suite = {
-  id: "coding",
-  name: "Coding",
-  short: "Coding",
-  blurb: "Write a JavaScript function; it's run in a sandbox against hidden test cases.",
-  tests: [
-    {
-      id: "fizzbuzz",
-      title: "FizzBuzz",
-      prompt: 'Write a function `fizzBuzz(n)` that returns an array of strings for 1..n: "Fizz" for multiples of 3, "Buzz" for multiples of 5, "FizzBuzz" for both, otherwise the number as a string.' + CODE,
-      code: { fn: "fizzBuzz", cases: [[[5], ["1", "2", "Fizz", "4", "Buzz"]], [[15], ["1", "2", "Fizz", "4", "Buzz", "Fizz", "7", "8", "Fizz", "Buzz", "11", "Fizz", "13", "14", "FizzBuzz"]], [[0], []]] },
-    },
-    {
-      id: "palindrome",
-      title: "Palindrome",
-      prompt: "Write a function `isPalindrome(s)` that returns true if the string reads the same forwards and backwards, ignoring case and any character that isn't a letter or digit." + CODE,
-      code: { fn: "isPalindrome", cases: [[["A man, a plan, a canal: Panama"], true], [["race a car"], false], [[""], true], [["No 'x' in Nixon"], true], [["ab2a"], false]] },
-    },
-    {
-      id: "fib",
-      title: "Fibonacci (fast)",
-      prompt: "Write a function `fib(n)` returning the nth Fibonacci number, with fib(0) = 0 and fib(1) = 1. It must handle n up to 70 quickly." + CODE,
-      code: { fn: "fib", cases: [[[0], 0], [[1], 1], [[10], 55], [[50], 12586269025], [[70], 190392490709135]] },
-    },
-    {
-      id: "flatten",
-      title: "Deep flatten",
-      prompt: "Write a function `flatten(arr)` that flattens arbitrarily nested arrays into one array, keeping element order. Don't use Array.prototype.flat." + CODE,
-      code: { fn: "flatten", cases: [[[[1, [2, [3, [4]], 5]]], [1, 2, 3, 4, 5]], [[[]], []], [[[[[]], [1], [[2, [3]]]]], [1, 2, 3]]] },
-    },
-    {
-      id: "roman",
-      title: "Roman numerals",
-      prompt: 'Write a function `romanToInt(s)` that converts a Roman numeral string (like "MCMXCIV") to an integer.' + CODE,
-      code: { fn: "romanToInt", cases: [[["III"], 3], [["LVIII"], 58], [["MCMXCIV"], 1994], [["IV"], 4], [["MMXXVI"], 2026]] },
-    },
-    {
-      id: "intervals",
-      title: "Merge intervals",
-      prompt: "Write a function `mergeIntervals(intervals)` that takes an array of [start, end] pairs (in any order) and returns the merged, non-overlapping intervals sorted by start. Intervals that touch (e.g. [1,2] and [2,3]) merge." + CODE,
-      code: { fn: "mergeIntervals", cases: [[[[[1, 3], [2, 6], [8, 10], [15, 18]]], [[1, 6], [8, 10], [15, 18]]], [[[[1, 4], [4, 5]]], [[1, 5]]], [[[[5, 6], [1, 2]]], [[1, 2], [5, 6]]], [[[]], []]] },
-    },
-    {
-      id: "lcs",
-      title: "Longest common subsequence",
-      prompt: "Write a function `lcsLength(a, b)` that returns the length of the longest common subsequence of strings a and b." + CODE,
-      code: { fn: "lcsLength", cases: [[["abcde", "ace"], 3], [["abc", "def"], 0], [["AGGTAB", "GXTXAYB"], 4], [["", "abc"], 0]] },
-    },
-    {
-      id: "duration",
-      title: "Parse a duration",
-      prompt: 'Write a function `parseDuration(s)` that converts strings like "1h30m15s", "45m", "2h" or "90s" into a total number of seconds. Units can appear in any combination but always in h, m, s order.' + CODE,
-      code: { fn: "parseDuration", cases: [[["1h30m15s"], 5415], [["45m"], 2700], [["2h"], 7200], [["90s"], 90], [["1h1s"], 3601]] },
-    },
-    {
-      id: "topk",
-      title: "Top-k frequent",
-      prompt: "Write a function `topKFrequent(nums, k)` that returns the k most frequent numbers in the array, ordered by frequency (highest first); break ties by the smaller number first." + CODE,
-      code: { fn: "topKFrequent", cases: [[[[1, 1, 1, 2, 2, 3], 2], [1, 2]], [[[4, 4, 5, 5, 6], 2], [4, 5]], [[[7], 1], [7]], [[[3, 3, 1, 1, 2, 2, 2], 3], [2, 1, 3]]] },
-    },
-    {
-      id: "brackets",
-      title: "Balanced brackets",
-      prompt: "Write a function `isBalanced(s)` that returns true if every (, [ and { in the string is closed by the matching bracket in the right order. Other characters are ignored." + CODE,
-      code: { fn: "isBalanced", cases: [[["([]{})"], true], [["([)]"], false], [["a(b[c]d)e"], true], [["(("], false], [[""], true], [["}"], false]] },
-    },
-  ],
-};
-
-const MC = "\n\nGive the final answer on its own last line as `ANSWER: <letter>`.";
-
-const knowledge: Suite = {
-  id: "knowledge",
-  name: "Knowledge",
-  short: "Knowledge",
-  blurb: "Multiple-choice questions across science, history, geography and computing.",
-  tests: [
-    { id: "sodium", title: "Chemistry", prompt: "What is the chemical symbol for sodium?\nA) S\nB) Na\nC) So\nD) Sd" + MC, grade: choiceIs("B") },
-    { id: "planet", title: "Astronomy", prompt: "Which is the largest planet in our solar system?\nA) Saturn\nB) Neptune\nC) Jupiter\nD) Earth" + MC, grade: choiceIs("C") },
-    { id: "austen", title: "Literature", prompt: "Who wrote 'Pride and Prejudice'?\nA) Jane Austen\nB) Charlotte Brontë\nC) Mary Shelley\nD) George Eliot" + MC, grade: choiceIs("A") },
-    { id: "atp", title: "Biology", prompt: "Which organelle produces most of a cell's ATP?\nA) Ribosome\nB) Golgi apparatus\nC) Nucleus\nD) Mitochondrion" + MC, grade: choiceIs("D") },
-    { id: "bsearch", title: "Algorithms", prompt: "What is the worst-case time complexity of binary search on a sorted array?\nA) O(n)\nB) O(log n)\nC) O(n log n)\nD) O(1)" + MC, grade: choiceIs("B") },
-    { id: "canberra", title: "Geography", prompt: "What is the capital of Australia?\nA) Sydney\nB) Melbourne\nC) Canberra\nD) Perth" + MC, grade: choiceIs("C") },
-    { id: "berlin", title: "History", prompt: "In which year did the Berlin Wall fall?\nA) 1987\nB) 1991\nC) 1985\nD) 1989" + MC, grade: choiceIs("D") },
-    { id: "http", title: "Networking", prompt: "What does the HTTP status code 404 mean?\nA) Not Found\nB) Forbidden\nC) Internal Server Error\nD) Moved Permanently" + MC, grade: choiceIs("A") },
-    { id: "light", title: "Physics", prompt: "Approximately how fast does light travel in a vacuum?\nA) 3,000 km/s\nB) 30,000 km/s\nC) 300,000 km/s\nD) 3,000,000 km/s" + MC, grade: choiceIs("C") },
-    { id: "photosynthesis", title: "Plant science", prompt: "Which gas do plants take in for photosynthesis?\nA) Oxygen\nB) Carbon dioxide\nC) Nitrogen\nD) Hydrogen" + MC, grade: choiceIs("B") },
-  ],
-};
-
 const JSON_ONLY = "\n\nOutput only the JSON, with no explanation.";
 
 const structured: Suite = {
   id: "structured",
   name: "Structured output",
-  short: "JSON",
+  category: "Instructions",
   blurb: "Extract and transform text into valid JSON with the requested shape.",
   tests: [
     {
@@ -482,7 +341,7 @@ const callsTo = (r: Reply, name: string) => r.toolCalls.filter((c) => c.name ===
 const tools: Suite = {
   id: "tools",
   name: "Tool use",
-  short: "Tools",
+  category: "Tools",
   blurb: "Function calling: picking the right tool, filling arguments, and knowing when not to.",
   tests: [
     {
@@ -597,7 +456,7 @@ function needle(tokens: number, depth: number, seed: number, facts: string[], qu
 const longContext: Suite = {
   id: "long",
   name: "Long context",
-  short: "Long ctx",
+  category: "Long context",
   blurb: "Find facts buried in long documents (2k–16k tokens). Needs enough context window.",
   tests: [
     { id: "n2k", title: "Needle · 2k tokens", ...needle(2000, 0.5, 1, ["The secret code for the vault is MAGENTA-7193."], "What is the secret code for the vault? Reply with only the code.", (r) => pass(r.content.includes("MAGENTA-7193"), "finds MAGENTA-7193")) },
@@ -617,5 +476,4 @@ const longContext: Suite = {
   ],
 };
 
-export const SUITES: Suite[] = [reasoning, instruction, coding, knowledge, structured, tools, longContext];
-export const suiteById = (id: string) => SUITES.find((s) => s.id === id);
+export const SUITES: Suite[] = [instruction, structured, tools, longContext];

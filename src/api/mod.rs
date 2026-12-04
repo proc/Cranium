@@ -115,10 +115,12 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/metrics", get(metrics))
         .route("/api/chats", get(chats_load).put(chats_save))
         .route("/api/public/password", post(set_password))
+        .merge(crate::bench::routes())
 }
 
 pub fn router(state: Arc<AppState>) -> Router {
     routes()
+        .merge(crate::bench::local_routes())
         .layer(axum::extract::DefaultBodyLimit::max(256 << 20))
         .layer(tower_http::cors::CorsLayer::very_permissive())
         .with_state(state)

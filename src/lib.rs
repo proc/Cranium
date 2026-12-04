@@ -2,6 +2,7 @@
 //! pool and the Ollama/OpenAI compatible HTTP API.
 
 pub mod api;
+pub mod bench;
 pub mod config;
 pub mod downloads;
 pub mod gguf;
