@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Activity, Compass, Download, Gauge, Library, LogOut, MessageSquare, Settings as SettingsIcon } from "lucide-react";
+import { Activity, Compass, Download, FlaskConical, Gauge, Library, LogOut, MessageSquare, Settings as SettingsIcon } from "lucide-react";
 import { EngineInfo, Session, api, auth, inTauri, inWeb, initEngine, openUrl } from "./api";
 import { isActive, loadChats, refreshModels, useStore, watchPulls } from "./store";
 import Chat from "./views/Chat";
@@ -9,9 +9,10 @@ import Downloads from "./views/Downloads";
 import Running from "./views/Running";
 import Settings from "./views/Settings";
 import Stats from "./views/Stats";
+import Benchmark from "./views/Benchmark";
 import Login from "./views/Login";
 
-export type View = "chat" | "models" | "discover" | "downloads" | "running" | "stats" | "settings";
+export type View = "chat" | "models" | "discover" | "downloads" | "running" | "stats" | "benchmark" | "settings";
 
 export default function App() {
   const [view, setView] = useState<View>("chat");
@@ -78,6 +79,7 @@ export default function App() {
     { id: "downloads", icon: <Download size={19} />, label: "Downloads", badge: activePulls },
     { id: "running", icon: <Activity size={19} />, label: "Running", badge: running },
     { id: "stats", icon: <Gauge size={19} />, label: "Stats" },
+    { id: "benchmark", icon: <FlaskConical size={19} />, label: "Bench" },
   ];
 
   return (
@@ -124,6 +126,7 @@ export default function App() {
             {view === "downloads" && <Downloads go={setView} />}
             {view === "running" && <Running />}
             {view === "stats" && <Stats />}
+            {view === "benchmark" && <Benchmark go={setView} />}
             {view === "settings" && <Settings engine={engine} />}
           </>
         )}
