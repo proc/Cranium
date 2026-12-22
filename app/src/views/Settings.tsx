@@ -247,6 +247,23 @@ export default function Settings({ engine }: { engine: EngineInfo }) {
             </section>
 
             {cfg.mlx?.supported && <KvCache cfg={cfg} up={up} />}
+
+            {cfg.mlx?.supported && (
+              <section className="settings-section">
+                <h3>Model code</h3>
+                <div className="row between">
+                  <span>Let MLX models run their own code</span>
+                  <label className="switch">
+                    <input type="checkbox" checked={cfg.trust_remote_code ?? true} onChange={(e) => up({ trust_remote_code: e.target.checked })} />
+                    <span />
+                  </label>
+                </div>
+                <p className="muted small">
+                  Some models ship Python files, such as a custom tokenizer, that must run for them to load. These run on your Mac with your permissions, so
+                  only use models from publishers you trust. When off, those models won't load.
+                </p>
+              </section>
+            )}
           </>
         )}
 

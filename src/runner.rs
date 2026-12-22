@@ -928,6 +928,20 @@ impl Runner {
         plan: Option<crate::plan::Plan>,
         no_speculation: bool,
     ) -> Result<Instance> {
+        // A missing path would otherwise reach the engine, and mlx-vlm/mlx-lm then
+        // treat it as a Hugging Face repo id and fail with a confusing error.
+        if let Some(f) = manifest
+            .files
+            .iter()
+            .chain(manifest.mmproj.iter())
+            .find(|f| !f.exists())
+        {
+            bail!(
+                "{}'s files are missing: {} no longer exists (moved or deleted?). Remove the model and download or import it again",
+                manifest.name,
+                f.display()
+            );
+        }
         let port = free_port()?;
         let mut speculative: Option<String> = None;
         let mlx = manifest.is_mlx();
@@ -989,19 +1003,41 @@ impl Runner {
             if let Some(p) = ls.mlx_prefill_step {
                 args.extend(["--prefill-step-size".into(), p.to_string()]);
             }
+            if crate::mlx::needs_remote_code(manifest.primary()) {
+                if self.cfg.trust_remote_code {
+                    tracing::info!("{} ships its own code; loading with --trust-remote-code", manifest.name);
+                    args.push("--trust-remote-code".into());
+                } else {
+                    bail!(
+                        "{} ships its own Python code (e.g. a custom tokenizer), and running model code is turned off in Settings",
+                        manifest.name
+                    );
+                }
+            }
             // mlx-vlm reads generation_config.json itself and has no sampling flags.
             if !vlm {
                 args.extend(crate::mlx::sampling_args(manifest.primary()));
             }
             args.extend(manifest.params.extra_args.iter().cloned());
-            // mlx-lm goes through Cranium's launcher, which pages KV caches to disk.
-            let bin = match (!vlm).then(|| crate::kvcache::launch(&self.cfg, &bin)).flatten() {
-                Some(l) => {
-                    args.insert(0, l.script.display().to_string());
-                    env = l.env;
-                    l.python
+            // mlx-lm goes through Cranium's launcher, which pages KV caches to disk;
+            // mlx-vlm through one that adds Python chat renderers (see the script).
+            let bin = if vlm {
+                match crate::mlx::vlm_launch(&bin) {
+                    Some((python, script)) => {
+                        args.insert(0, script.display().to_string());
+                        python
+                    }
+                    None => bin,
                 }
-                None => bin,
+            } else {
+                match crate::kvcache::launch(&self.cfg, &bin) {
+                    Some(l) => {
+                        args.insert(0, l.script.display().to_string());
+                        env = l.env;
+                        l.python
+                    }
+                    None => bin,
+                }
             };
             let ctx = manifest.details.context_length.unwrap_or(0) as u32;
             (bin, args, ctx, 1, dir, if vlm { "mlx-vlm" } else { "mlx" })

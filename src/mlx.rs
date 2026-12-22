@@ -39,15 +39,45 @@ pub fn version(bin: &Path) -> Option<String> {
 pub fn install(mut log: impl FnMut(&str)) -> Result<PathBuf> {
     let lm = install_pkg(&venv(), "mlx-lm", "mlx_lm.server", &mut log)?;
     log(&format!("installed mlx-lm {}", version(&lm).unwrap_or_default()));
+    install_model_code_deps(&venv(), &mut log);
     // mlx-vlm is optional: a failure here leaves mlx-lm working.
     match install_pkg(&vlm_venv(), "mlx-vlm", "mlx_vlm.server", &mut log) {
-        Ok(vlm) => log(&format!(
-            "installed mlx-vlm {}",
-            vlm_version(&vlm).unwrap_or_default()
-        )),
+        Ok(vlm) => {
+            log(&format!(
+                "installed mlx-vlm {}",
+                vlm_version(&vlm).unwrap_or_default()
+            ));
+            install_model_code_deps(&vlm_venv(), &mut log);
+        }
         Err(e) => log(&format!("mlx-vlm couldn't be installed ({e:#}); mlx-lm still works")),
     }
     Ok(lm)
+}
+
+/// Packages that models' own code (see `needs_remote_code`) commonly imports
+/// but mlx-lm/mlx-vlm don't depend on, e.g. Qwen4's tokenizer.
+const MODEL_CODE_DEPS: &[&str] = &["tiktoken", "xgrammar"];
+
+/// Best effort: a model that needs one of these then fails with pip's hint.
+fn install_model_code_deps(dir: &Path, log: &mut dyn FnMut(&str)) {
+    for pkg in MODEL_CODE_DEPS {
+        let mut cmd = match which("uv") {
+            Some(uv) => {
+                let mut c = crate::process::command(&uv);
+                c.args(["pip", "install", "-q", "--python"]).arg(dir.join("bin/python"));
+                c
+            }
+            None => {
+                let mut c = crate::process::command(dir.join("bin/pip"));
+                c.args(["install", "-q"]);
+                c
+            }
+        };
+        match cmd.arg(pkg).output() {
+            Ok(o) if o.status.success() => {}
+            _ => log(&format!("{pkg} couldn't be installed; models whose code needs it won't load")),
+        }
+    }
 }
 
 fn install_pkg(dir: &Path, pkg: &str, bin_name: &str, log: &mut dyn FnMut(&str)) -> Result<PathBuf> {
@@ -113,6 +143,21 @@ fn install_pkg(dir: &Path, pkg: &str, bin_name: &str, log: &mut dyn FnMut(&str))
 
 /// mlx-vlm runs architectures mlx-lm doesn't have yet (Inkling 2, most
 /// vision-language models). Its own venv: `~/.cranium/mlx-vlm`.
+const VLM_LAUNCHER: &str = include_str!("mlx_vlm_launcher.py");
+
+/// How to start `mlx_vlm.server` at `server_bin` through Cranium's launcher
+/// (interpreter, launcher script), which lets models with their own Python chat
+/// renderer use it. None when the server's Python can't be found (the stock
+/// server runs).
+pub fn vlm_launch(server_bin: &Path) -> Option<(PathBuf, PathBuf)> {
+    let python = crate::kvcache::python_of(server_bin)?;
+    let script = home().join("mlx_vlm_launcher.py");
+    if std::fs::read_to_string(&script).ok().as_deref() != Some(VLM_LAUNCHER) {
+        std::fs::write(&script, VLM_LAUNCHER).ok()?;
+    }
+    Some((python, script))
+}
+
 pub fn vlm_venv() -> PathBuf {
     home().join("mlx-vlm")
 }
@@ -298,9 +343,45 @@ pub fn supports(cfg: &Config, model_type: &str) -> Option<bool> {
     None
 }
 
+/// Does this MLX folder ship its own Python code? Transformers loads it only
+/// with `trust_remote_code`; configs that need it name it in an `auto_map`.
+pub fn needs_remote_code(model_dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(model_dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let p = e.path();
+        p.extension().is_some_and(|x| x == "json")
+            && std::fs::read_to_string(&p)
+                .ok()
+                .filter(|s| s.contains("\"auto_map\""))
+                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                .is_some_and(|v| v.get("auto_map").is_some_and(|m| m.is_object()))
+    })
+}
+
 #[cfg(test)]
 mod sampling_tests {
     use super::*;
+
+    #[test]
+    fn detects_remote_code() {
+        let dir = std::env::temp_dir().join(format!("cranium-rc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("config.json"), r#"{"model_type":"qwen3"}"#).unwrap();
+        assert!(!needs_remote_code(&dir));
+        // Nested mentions don't count; only a top-level auto_map does.
+        std::fs::write(dir.join("notes.json"), r#"{"x":{"auto_map":{}}}"#).unwrap();
+        assert!(!needs_remote_code(&dir));
+        std::fs::write(
+            dir.join("tokenizer_config.json"),
+            r#"{"auto_map":{"AutoTokenizer":["tokenization_x.XTokenizer",null]}}"#,
+        )
+        .unwrap();
+        assert!(needs_remote_code(&dir));
+        assert!(!needs_remote_code(&dir.join("missing")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn defaults_from_generation_config() {

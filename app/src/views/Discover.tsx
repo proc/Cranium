@@ -170,6 +170,10 @@ export default function Discover({ go }: { go: (v: View) => void }) {
     [results, category, size, fitsOnly, budget],
   );
   const localFilter = ["code", "reasoning", "moe"].includes(category) || size !== "any" || fitsOnly;
+  /** Results Hugging Face returned that Cranium can't run (image, audio, video…). */
+  const unsupported = useMemo(() => results.filter((m) => !runnable(m)), [results]);
+  const directHit = isRepoId ? results.find((r) => r.id.toLowerCase() === direct.toLowerCase()) : undefined;
+  const directUnsupported = directHit && !runnable(directHit) ? directHit : undefined;
 
   // Infinite scroll, and keep fetching while local filters leave the list short.
   useEffect(() => {
@@ -287,7 +291,13 @@ export default function Discover({ go }: { go: (v: View) => void }) {
         <DownloadsTray go={go} />
         {error && <div className="banner err">{error}</div>}
 
-        {isRepoId && !results.some((r) => r.id.toLowerCase() === direct.toLowerCase()) && (
+        {directUnsupported && (
+          <div className="banner warn">
+            {directUnsupported.id} is {directUnsupported.task ? `a ${directUnsupported.task} model` : "not a text model"}. Cranium runs text and
+            vision-language models only, so it can't run this one.
+          </div>
+        )}
+        {isRepoId && !directHit && (
           <button className="list-row hf-row direct" onClick={() => setSelected(direct)}>
             <ExternalLink size={14} />
             <div className="grow">
@@ -317,7 +327,11 @@ export default function Discover({ go }: { go: (v: View) => void }) {
           ))}
           {!loading && visible.length === 0 && (
             <div className="muted pad">
-              {results.length && localFilter ? "Nothing here matches these filters yet." : `No ${format.toUpperCase()} models found.`}
+              {results.length && unsupported.length === results.length
+                ? "Every match is an image, audio or video model, which Cranium can't run."
+                : results.length && localFilter
+                  ? "Nothing here matches these filters yet."
+                  : `No ${format.toUpperCase()} models found.`}
               {filtered && (
                 <>
                   {" "}
@@ -339,7 +353,11 @@ export default function Discover({ go }: { go: (v: View) => void }) {
           ) : next ? (
             ""
           ) : results.length ? (
-            "That's everything."
+            visible.length > 0 && unsupported.length > 0 ? (
+              `That's everything. ${unsupported.length} image, audio or video model${unsupported.length === 1 ? "" : "s"} hidden — Cranium can't run those.`
+            ) : (
+              "That's everything."
+            )
           ) : (
             ""
           )}

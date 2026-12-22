@@ -62,7 +62,7 @@ pub fn launch(cfg: &Config, server_bin: &Path) -> Option<Launch> {
 pub const CONTROL_PATH: &str = "/cranium/prompt-cache";
 
 /// The interpreter a console script runs on: its shebang, else `python` beside it.
-fn python_of(script: &Path) -> Option<PathBuf> {
+pub(crate) fn python_of(script: &Path) -> Option<PathBuf> {
     use std::io::{BufRead, BufReader};
     let mut first = String::new();
     BufReader::new(std::fs::File::open(script).ok()?)

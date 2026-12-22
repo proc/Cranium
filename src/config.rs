@@ -62,6 +62,9 @@ pub struct Config {
     pub kv_ssd_cache: bool,
     /// Size limit of that cache in GiB. 0 = automatic (from free disk space).
     pub kv_ssd_cache_gb: f64,
+    /// Let MLX models that ship their own Python code (an `auto_map` in their
+    /// configs, e.g. a custom tokenizer) run it: passes `--trust-remote-code`.
+    pub trust_remote_code: bool,
     /// Hugging Face token for gated repos (also read from HF_TOKEN).
     pub hf_token: Option<String>,
     /// Use GGUF models already downloaded by Ollama (run with llama.cpp, not copied).
@@ -103,6 +106,7 @@ impl Default for Config {
             cache_reuse: 256,
             kv_ssd_cache: true,
             kv_ssd_cache_gb: 0.0,
+            trust_remote_code: true,
             hf_token: None,
             import_ollama: true,
             import_lmstudio: true,

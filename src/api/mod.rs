@@ -1081,6 +1081,7 @@ async fn put_config(State(s): S, Body(mut v): Body<Value>) -> ApiResult<Json<Val
             c.cache_reuse,
             c.kv_ssd_cache,
             c.kv_ssd_cache_gb,
+            c.trust_remote_code,
             c.extra_args,
             c.hf_token
         ])

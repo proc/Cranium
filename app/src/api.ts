@@ -377,6 +377,8 @@ export type Config = {
   kv_ssd_cache?: boolean;
   /** GiB; 0 = automatic. */
   kv_ssd_cache_gb?: number;
+  /** Pass --trust-remote-code to MLX models that ship their own code. */
+  trust_remote_code?: boolean;
   hf_token: string | null;
   llama_server_resolved?: string | null;
   home?: string;
